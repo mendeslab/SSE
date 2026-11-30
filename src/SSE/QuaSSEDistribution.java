@@ -100,7 +100,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     // A key describes the ordinary branch ending at its parent's age. The child visit results
     // additionally certify that both inputs to this merge still represent the same subtrees.
     private record Branch(int parent, int left, int right, double start, double end,
-                          String taxon, double observation) {}
+                          String taxon, Double observation) {}
 
     // Compare numerical inputs: a shared link can be clean after another consumer refreshes it,
     // and a restored grid can have equal coordinates under a different revision number.
@@ -310,7 +310,9 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     // Validate that encoding before using binary-node helpers; repeat after tree proposals.
     private void validateSamplingTree() {
         hasFossils = hasTerminalFossils = hasBifurcations = false;
-        boolean hasLivingSample = false;
+        boolean hasLivingSample = false, hasMeasurement = false;
+        GaussianTipObservationModel observations = q2dInput.get() instanceof GaussianTipObservationModel normal
+                ? normal : null;
         for (Node node : tree.getNodesAsArray()) {
             if (!Double.isFinite(node.getHeight()) || node.getHeight() < 0
                     || (!node.isRoot() && node.getHeight() > node.getParent().getHeight()))
@@ -323,9 +325,11 @@ public class QuaSSEDistribution extends QuaSSEProcess {
                 }
                 if (node.isDirectAncestor() && node.getHeight() == 0)
                     throw new IllegalArgumentException("Ancestor observations must have positive age: " + node.getID());
-                if (q2dInput.get() instanceof GaussianTipObservationModel normal
-                        && !normal.quTraitsInput.get().getKeysList().contains(node.getID()))
-                    throw new IllegalArgumentException("Missing trait observation for sample " + node.getID());
+                if (observations != null) {
+                    if (!observations.quTraitsInput.get().getKeysList().contains(node.getID()))
+                        throw new IllegalArgumentException("Missing trait key for sample " + node.getID());
+                    if (observations.observationFor(node.getID()) != null) hasMeasurement = true;
+                }
             } else {
                 if (!node.isFake()) hasBifurcations = true;
                 if (node.getChildCount() != 2)
@@ -334,6 +338,8 @@ public class QuaSSEDistribution extends QuaSSEProcess {
                     throw new IllegalArgumentException("Ambiguous pair of ancestor leaves at node " + node.getID());
             }
         }
+        if (observations != null && !hasMeasurement)
+            throw new IllegalArgumentException("QuaSSE requires at least one measured trait among sampled taxa.");
         if (conditionOnRoot && (tree.getRoot().isLeaf() || tree.getRoot().isFake()))
             throw new IllegalArgumentException("QuaSSE requires an ordinary bifurcating root, without a stem.");
         if (conditionOnRoot && conditionOnRhoSampling
@@ -1367,7 +1373,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
         boolean tip = node.isLeaf();
         return new Branch(node.getParent().getNr(), tip ? -1 : node.getLeft().getNr(),
                 tip ? -1 : node.getRight().getNr(), node.getHeight(), node.getParent().getHeight(),
-                tip ? node.getID() : null, tip ? normal.quTraitsInput.get().getValue(node.getID()) : 0);
+                tip ? node.getID() : null, tip ? normal.observationFor(node.getID()) : null);
     }
 
     // Start an ordinary branch from its tip density or its two completed child rows.

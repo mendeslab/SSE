@@ -182,7 +182,8 @@ Ordinary bifurcation & $\lambda(x)D_{\rm left}(x,t)D_{\rm right}(x,t)$\\
 \label{tab:node-events}
 \end{table}
 
-A living tip combines its sampling probability with its measurement density. At a fossil age,
+For an unmeasured trait at any sampling event, integrating $g(y\mid x)$ over $y$ gives one
+for every $x$. The other factors in Table~\ref{tab:node-events} still apply. At a fossil age,
 $\psi\,dt$ is the sampling probability to first order, so $\psi$ is the event-time density factor,
 not a probability to be multiplied by the solver's timestep. For a terminal fossil, the
 non-removing sample is followed by an unobserved continuation. Summing over all continuations

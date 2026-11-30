@@ -44,11 +44,14 @@ The Newick tree is `(A:2,(F:0.5,(S:0,B:0.75):0.25):1);`:
 
 BEAST represents an ancestor observation as a leaf on an exactly zero-length branch from a binary
 sampling-event node. The other child is the continuing lineage. The API calls the parent `isFake()`
-and the observation leaf `isDirectAncestor()`; the observation event is real. Every sample label,
-including S, must have a continuous observation. Unary nodes, multifurcations, ambiguous pairs of
-ancestor leaves, and present-day ancestor events are not supported. A sampling-event root is
-supported only in origin mode, not in this example. No tree operators should be added to this
-fixed-tree example.
+and the observation leaf `isDirectAncestor()`; the observation event is real.
+Unary nodes, multifurcations, ambiguous pairs of ancestor leaves, and present-day ancestor events
+are not supported. A sampling-event root is supported only in origin mode, not in this example.
+No tree operators should be added to this fixed-tree example.
+
+Give every sample a key in `quTraits`, including sampled ancestors. For example,
+`keys="A B F S" value="-0.2 0.1 NaN 0.0"` marks F as unmeasured. Its fossil sampling event still
+contributes to the likelihood. At least one sample in the tree must have a finite measurement.
 
 **At least one genuinely living sample is required.** BEAST measures heights from the youngest
 sample. A fossil-only tree can therefore appear to have a zero-height tip; that does not make

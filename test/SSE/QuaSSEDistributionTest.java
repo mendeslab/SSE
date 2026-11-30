@@ -1776,6 +1776,30 @@ public class QuaSSEDistributionTest {
         Assert.assertEquals(.01, grid.getDx(), 0.0);
     }
 
+    // Coordinate comparisons catch shifted grids that a finite likelihood would miss, including
+    // the spacing-only bin count and the diffusion width from a single measurement.
+    @Test
+    public void testGridIgnoresMissingMeasurements() {
+        for (String measured : new String[]{"-0.2", "-0.2 0.4"}) {
+            QuaSSEGrid grid = new QuaSSEGrid();
+            grid.initByName("traits", new RealParameter(measured), "origin", "2", "drift", "0", "diffusion", "0.05");
+            for (Double dx : new Double[]{null, 0.01}) {
+                if (dx != null && measured.equals("-0.2")) continue;
+                grid.dXInput.setValue(dx, grid);
+                grid.traitsInput.setValue(new RealParameter(measured), grid);
+                grid.initAndValidate();
+                double[] coarse = grid.copyX(true), fine = grid.copyX(false);
+                grid.traitsInput.setValue(new RealParameter("NaN " + measured + " NaN"), grid);
+                grid.initAndValidate();
+                Assert.assertArrayEquals(coarse, grid.copyX(true), 0);
+                Assert.assertArrayEquals(fine, grid.copyX(false), 0);
+            }
+            grid.traitsInput.setValue(new RealParameter("NaN"), grid);
+            Assert.assertTrue(Assert.assertThrows(IllegalArgumentException.class, grid::initAndValidate)
+                    .getMessage().contains("at least one measured trait"));
+        }
+    }
+
     // Padding must leave the requested interval active, including zero observed range and drift.
     // Likelihood references cannot check this geometry; retain while automatic grids use these bounds.
     @Test
@@ -1944,6 +1968,14 @@ public class QuaSSEDistributionTest {
         Assert.assertNull(generated.originInput.get());
         Assert.assertSame(distribution.treeInput.get(), generated.treeInput.get());
         Assert.assertEquals(evaluate(restored), evaluate(distribution), 1e-12);
+        // Parse an actual missing value and compare it with the same edit to the live parameter.
+        String mixedXml = xml.replace("0.0 0.1", "0.0 NaN");
+        Assert.assertNotEquals(xml, mixedXml);
+        ((GaussianTipObservationModel) restored.q2dInput.get()).quTraitsInput.get().setValue(1, Double.NaN);
+        try (QuaSSEDistribution mixed = (QuaSSEDistribution) new beast.base.parser.XMLParser()
+                .parseBareFragment(mixedXml, true)) {
+            Assert.assertEquals(evaluate(restored), evaluate(mixed), 1e-12);
+        }
     }
 
     // Underresolved but finite kernels must remain usable without flooding output. Existing
@@ -2465,10 +2497,36 @@ public class QuaSSEDistributionTest {
         Tree tree = cached.treeInput.get();
         RealParameter rho = cached.presentSamplingProbabilityInput.get();
         State state = new State();
-        state.initByName("stateNode", tree, "stateNode", rho);
+        RealParameter traits = ((GaussianTipObservationModel) cached.q2dInput.get()).quTraitsInput.get();
+        state.initByName("stateNode", tree, "stateNode", rho, "stateNode", traits);
         state.initialise();
         state.setPosterior(cached);
         double accepted = state.robustlyCalcPosterior(cached);
+
+        // Dropping one measurement changes only its branch and ancestors on this fixed grid.
+        state.store(0);
+        traits.setValue(0, Double.NaN);
+        state.storeCalculationNodes();
+        state.checkCalculationNodesDirtiness();
+        cached.integrated.clear();
+        double missing = cached.calculateLogP();
+        Node a = tree.getRoot().getLeft().getLeft().getLeft();
+        Assert.assertEquals("A", a.getID());
+        Assert.assertEquals(Set.of(a.getNr(), a.getParent().getNr(), a.getParent().getParent().getNr()),
+                cached.integrated);
+        QuaSSEDistribution freshMissing = fossilDistribution(newick, 1.05, true, 256, .02, .025, 5, 2);
+        ((GaussianTipObservationModel) freshMissing.q2dInput.get()).quTraitsInput.get().setValue(0, Double.NaN);
+        Assert.assertEquals(evaluate(freshMissing), missing, 1e-12);
+        cached.integrated.clear();
+        Assert.assertEquals(missing, cached.calculateLogP(), 0);
+        Assert.assertTrue(cached.integrated.isEmpty());
+        for (int i = 1; i < traits.getDimension(); ++i) traits.setValue(i, Double.NaN);
+        Assert.assertEquals(Double.NEGATIVE_INFINITY, cached.calculateLogP(), 0);
+        state.restore();
+        state.restoreCalculationNodes();
+        state.setEverythingDirty(false);
+        Assert.assertEquals(accepted, cached.calculateLogP(), 1e-12);
+        Assert.assertTrue(cached.integrated.isEmpty());
 
         // Alternate full rebuilds and local proposals, rejecting and accepting one of each.
         boolean threaded = useWorkers && "native".equals(cached.integrationBackendInput.get());
@@ -3147,6 +3205,32 @@ public class QuaSSEDistributionTest {
         Assert.assertEquals("reinitialized tree " + tree.getRoot().toNewick(), initial, evaluate(d), 1e-8);
     }
 
+    // Integrating a measurement out of the full likelihood checks its scale at all three sample
+    // events. Fully measured references cannot detect a dropped fossil factor or a normalized unit row.
+    @Test
+    public void testMarginalizeTipMeasurement() {
+        Normal start = new Normal();
+        start.initByName("mean", "0", "sigma", "0.25");
+        QuaSSEDistribution d = fossilDistribution("(A:0.4,(F:0.1,(S:0,B:0.1):0.1):0.2);",
+                0.15, true, 256, 0.02, 0.025, 5, 2, "conditionOnRoot", false,
+                "origin", new RealParameter("0.5"), "startTraitDistribution", start);
+        RealParameter traits = ((GaussianTipObservationModel) d.q2dInput.get()).quTraitsInput.get();
+        State state = new State();
+        state.initByName("stateNode", traits);
+        state.initialise();
+        state.setPosterior(d);
+        for (int tip : new int[]{0, 2, 3}) {
+            double saved = traits.getValue(tip), integral = 0;
+            for (int j = -20; j <= 20; ++j) {
+                traits.setValue(tip, j * 0.08);
+                integral += Math.exp(state.robustlyCalcPosterior(d)) * 0.08;
+            }
+            traits.setValue(tip, Double.NaN);
+            Assert.assertEquals(traits.getKeysList().get(tip), Math.log(integral), state.robustlyCalcPosterior(d), 1e-7);
+            traits.setValue(tip, saved);
+        }
+    }
+
     // Independent 70-digit matrix-exponential references protect event factors and normalization;
     // reaction-only tests cannot detect missing/duplicated ψ, ρ, E, or λ in tree pruning.
     @Test
@@ -3315,6 +3399,17 @@ public class QuaSSEDistributionTest {
     public void testFossilTreeValidation() {
         QuaSSEDistribution distribution = fossilDistribution("(A:2,F:1.5);", 0, true,
                 2048, 3.75 / 959, 1.0 / 64, Math.sqrt(80), 2);
+        // Finite entries for B and S cannot supply measurements for the sampled taxa A and F.
+        RealParameter traits = ((GaussianTipObservationModel) distribution.q2dInput.get()).quTraitsInput.get();
+        traits.setValue(0, Double.NaN);
+        traits.setValue(2, Double.NaN);
+        Assert.assertTrue(Assert.assertThrows(IllegalArgumentException.class, distribution::initAndValidate)
+                .getMessage().contains("at least one measured trait"));
+        traits.setValue(0, -0.2);
+        traits.setValue(2, Double.POSITIVE_INFINITY);
+        Assert.assertTrue(Assert.assertThrows(IllegalArgumentException.class, distribution::initAndValidate)
+                .getMessage().contains("F"));
+        traits.setValue(2, 0.3);
         String[] invalidTrees = {"(A:2);", "(A:2,B:2,F:1.5);", "(S:0,A:2);",
                 "(A:2,(F:0,S:0):1);", "(A:2,missing:1.5);"};
         String[] reasons = {"binary", "binary", "ordinary bifurcating root", "Ambiguous", "Missing trait"};

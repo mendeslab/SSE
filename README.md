@@ -86,7 +86,8 @@ so their time source is available during XML initialization, including for singl
 
 Bin counts remain fixed during MCMC (`nX=1024`, `hiLoRatio=4` by default). Omitted physical controls
 are recalculated from current parameters. Let T be origin age when supplied, otherwise root age,
-m the observed midpoint, R the observed range, v drift, and q diffusion variance per unit time.
+m the midpoint and R the range of the measured trait values, v drift, and q diffusion variance per
+unit time. A `NaN` in `quTraits` marks an unmeasured sample. At least one sample must be measured.
 The requested trait interval contains both m ± rangeMultiplier*R/2 and m − v*T ± 3*sqrt(q*T).
 Its active interval therefore covers observations and a six-sigma ancestral diffusion range.
 `rangeMultiplier` defaults to 5. With kernel-support distances aL and aR, automatic coarse spacing

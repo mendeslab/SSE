@@ -40,7 +40,8 @@ and fossil observations, so $E$ is not simply the probability of biological exti
 $D(x,t)$ describes the likelihood contribution of a particular observed descendant subtree,
 conditional on the ancestral lineage's trait and age. Continuous observations make it a density
 contribution rather than a probability bounded by one. At the present, $E(x,0)=1-\rho$; a sampled
-living tip with observed trait $y$ contributes $D(x,0)=\rho g(y\mid x)$.
+living tip with observed trait $y$ contributes $D(x,0)=\rho g(y\mid x)$. If its trait is
+unmeasured, the tip contributes $D(x,0)=\rho$ for every $x$.
 
 Calculations proceed from observations toward ancestors, combining descendant contributions at
 events. The final likelihood also depends on how the process starts and what sampling success is

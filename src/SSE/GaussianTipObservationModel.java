@@ -13,7 +13,8 @@ import java.util.Arrays;
  */
 public class GaussianTipObservationModel extends CalculationNode implements LinkFn {
 
-    final public Input<RealParameter> quTraitsInput = new Input<>("quTraits", "Quantitative trait values observed at tips", Input.Validate.REQUIRED);
+    final public Input<RealParameter> quTraitsInput = new Input<>("quTraits",
+            "Keyed tip measurements; NaN denotes an unmeasured trait", Input.Validate.REQUIRED);
     // final public Input<RealParameter> dtInput = new Input<>("dt", "Length of time interval over which integration is carried out.", Input.Validate.REQUIRED);
     // final public Input<RealParameter> diffusionInput = new Input<>("diffusion", "Diffusion term of quantitative trait diffusion process.", Input.Validate.REQUIRED);
     final public Input<Function> sdNormalQuTrValueInput = new Input<>("sdNormalQuTrValue", "User-specified standard deviation of normal distribution for trait values (not trait value change!).", Input.Validate.REQUIRED);
@@ -48,37 +49,27 @@ public class GaussianTipObservationModel extends CalculationNode implements Link
         return refreshedSomething;
     }
 
-    /*
-     *
-     */
+    // BEAST parses the keyed vector as doubles. Only NaN denotes an absent measurement.
+    Double observationFor(String taxon) {
+        Double value = quTraits.getValue(taxon);
+        if (value.isInfinite())
+            throw new IllegalArgumentException("Infinite trait measurement for sample " + taxon);
+        return value.isNaN() ? null : value;
+    }
+
+    // Initialize the observation likelihood in the active bins of a tip's cleared row.
     @Override
-    public double[] getY(double[] x, double[] y, int[] nLeftNRightFlanksHi, String spName, boolean ignoreRefresh) {
-        boolean refreshedSomething = false;
-        if (!ignoreRefresh) refreshedSomething = refreshParams();
-        int nLeftFlanks = nLeftNRightFlanksHi[0];
-        int nRightFlanks = nLeftNRightFlanksHi[1];
-
-        /*
-         * if either we don't care about refreshing, or we do and something was refreshed,
-         * we repopulate y
-         */
-        if (ignoreRefresh || refreshedSomething) {
-            /*
-             * for my unit test, I had to do +1 below, because my number of useful bins results from
-             * subtracts an additional bin on top of the left and right flanks
-             *
-             * we divide y/2 because esDs array will be twice the number of useful bins to store
-             * real and complex parts
-             */
-            // if ((x.length + nLeftFlanks + nRightFlanks + 1) != y.length/2) throw new RuntimeException("Sizes of x (qu trait) and y (esDs) differ. Exiting...");
-
-            double observedTrait = quTraits.getValue(spName);
-            for (int i=0; i<x.length; i++) {
-                y[i] = SSEUtils.getNormalDensity(x[i], observedTrait, sdNormalQuTrValue);
-                // System.out.println("x["+ i + "] = " + x[i] + " : " + y[i]);
+    public double[] getY(double[] x, double[] y, int[] flanks, String taxon, boolean ignoreRefresh) {
+        if (ignoreRefresh || refreshParams()) {
+            Double measured = observationFor(taxon);
+            // Integrating the Gaussian over all possible measurements gives one for every trait.
+            if (measured == null) {
+                Arrays.fill(y, 0, x.length, 1.0);
+            } else {
+                for (int i = 0; i < x.length; ++i)
+                    y[i] = SSEUtils.getNormalDensity(x[i], measured, sdNormalQuTrValue);
             }
         }
-
         return y;
     }
 

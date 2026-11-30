@@ -40,11 +40,12 @@ public class QuaSSEGrid extends CalculationNode {
         if ((treeInput.get() == null) == (originInput.get() == null))
             throw new IllegalArgumentException("QuaSSEGrid requires exactly one of tree and origin.");
         nXbinsLo = nXInput.get() == null ? 1024 : nXInput.get();
+        double[] range = measuredRange();
+        if (range[0] > range[1] && (nXInput.get() == null || dXInput.get() == null || xMidInput.get() == null))
+            throw new IllegalArgumentException("Automatic QuaSSE grid requires at least one measured trait.");
         // Preserve spacing-only configuration: choose dimensions once from the observed range.
         if (nXInput.get() == null && dXInput.get() != null) {
-            double[] values = traitsInput.get().getDoubleValues();
-            double width = (Arrays.stream(values).max().orElse(Double.NaN)
-                    - Arrays.stream(values).min().orElse(Double.NaN)) * rangeMultiplierInput.get();
+            double width = (range[1] - range[0]) * rangeMultiplierInput.get();
             double count = Math.pow(2, Math.ceil(Math.log(width / dXInput.get()) / Math.log(2)));
             if (!Double.isFinite(count) || count < 1 || count > Integer.MAX_VALUE)
                 throw new IllegalArgumentException("Cannot derive nX from trait range and dX; supply nX explicitly.");
@@ -168,14 +169,24 @@ public class QuaSSEGrid extends CalculationNode {
         return new double[] {leftDistance, rightDistance};
     }
 
-    // Return {lower, upper}: the union of the observation interval and the backward diffusion
-    // interval. Six sigma is the total diffusion width, centered at the midpoint minus drift*age.
-    private double[] calculateTraitBounds(double candidateDrift, double candidateDiffusion, double age) {
+    // Both spacing-only bin counts and dynamic bounds use the extrema of the measured entries.
+    private double[] measuredRange() {
         double min = Double.POSITIVE_INFINITY, max = Double.NEGATIVE_INFINITY;
-        for (double value : traitsInput.get().getDoubleValues()) {
+        RealParameter traits = traitsInput.get();
+        for (int i = 0; i < traits.getDimension(); ++i) {
+            double value = traits.getArrayValue(i);
+            if (Double.isNaN(value)) continue;
             min = Math.min(min, value);
             max = Math.max(max, value);
         }
+        return new double[]{min, max};
+    }
+
+    // Return {lower, upper}: the union of the observation interval and the backward diffusion
+    // interval. Six sigma is the total diffusion width, centered at the midpoint minus drift*age.
+    private double[] calculateTraitBounds(double candidateDrift, double candidateDiffusion, double age) {
+        double[] range = measuredRange();
+        double min = range[0], max = range[1];
         double middle = min / 2 + max / 2;
         double halfObserved = (max - min) * rangeMultiplierInput.get() / 2;
         double halfDiffusion = 3 * Math.sqrt(candidateDiffusion * age);
