@@ -210,6 +210,25 @@ trait and age to leave no samples. In particular, the $\lambda E^2$ in its diffe
 equation already integrates over possible births in unobserved histories; an observed split
 does not add another such update to $E$.
 
+\subsection{A designated shift in diversification rates}
+Let $r$ be the regime of a branch, global or focal. Equations~\eqref{eq:E} and~\eqref{eq:D}
+use the pair $(\lambda_r(x),\mu_r(x))$ throughout that branch. With the indicator off, every
+branch uses the global pair. With it on, locate the MRCA of the designated samples on the
+current tree. Follow its ancestral lineage back through any sampled ancestors to the first
+ordinary bifurcation. The focal regime starts on the daughter leading to the MRCA and applies
+to all its descendants. A sampled ancestor named among the designating taxa refers to the
+observation on its continuing lineage. The active model requires this older bifurcation.
+There is no density factor for the position of the shift, which is specified by the tree.
+
+The trait $x$ is inherited at the split. The parent splits at the global rate, giving
+\[
+ D^+(x,t)=\lambda_{\rm global}(x)D_{\rm focal}(x,t)D_{\rm sister}(x,t).
+\]
+Splits farther down the focal lineage use $\lambda_{\rm focal}(x)$. At a terminal fossil the
+unobserved continuation has probability $E_r(x,t)$ under that fossil's regime. A sample on
+a continuing stem contributes $\psi gD_{\rm continuing}$ and both stem segments use the same
+rates. These rules also apply with a missing measurement, for which $g=1$.
+
 \subsection{How branches carry the no-sample probability}\label{sec:branch-E}
 Mathematically there is one function $E(x,t)$ for the given rates and present-sampling boundary.
 It is independent of the specified observed subtree. The implementation nevertheless propagates
@@ -220,7 +239,8 @@ used to advance $D$, without temporal interpolation from another calculation.
 A living tip starts with $E(x,0)=1-\rho$. For each terminal fossil, an $E$-only calculation
 starts at the present and advances to the fossil's age; that array supplies both the terminal
 factor in Table~\ref{tab:node-events} and the starting $E$ for its ancestral branch.
-At an ordinary bifurcation, the implementation copies the left child's $E$ at the node age;
+At an ordinary bifurcation the ancestral branch takes $E$ from a daughter in its own regime
+(the background sister at the shift, otherwise the left child);
 at a sampled ancestor it copies the continuing child's $E$. Internal branches therefore
 inherit an array, rather than restarting from the present. Origin-stem propagation similarly
 advances the root's $E$ and $D$ together.
@@ -426,7 +446,7 @@ With normalized, data-independent $\pi$, the descendant-data density under this 
  \qquad N_r=\int\pi(x)D_r(x)\,dx.
 \]
 For sample-success conditioning, both daughters must satisfy the chosen event. At fixed $x$
-their futures are independent, so the success probability is $[1-E(x,t_r)]^2$ or
+their futures are independent. When both start in the global regime, the success probability is $[1-E(x,t_r)]^2$ or
 $[1-Q(x,t_r)]^2$. Integrating against $\pi_{\rm split}$ gives $Z_r/C$.
 Dividing the data density by that success probability cancels $C$:
 \begin{equation}\label{eq:root-condition}
@@ -437,6 +457,13 @@ Dividing the data density by that success probability cancels $C$:
  \int\pi(x)\lambda(x)\,dx & \text{no sample-success condition}.
  \end{cases}
 \end{equation}
+When one root daughter starts the focal stem, the two regimes have separate success probabilities.
+The squared factor becomes $S_{\rm global}(x,t_r)S_{\rm focal}(x,t_r)$ in
+Equation~\eqref{eq:root-condition}, where $S_r=1-E_r$ for any sample or $S_r=1-Q_r$ for a living sample. The product is taken
+at the shared trait before integration, and the root event still contributes
+$\lambda_{\rm global}(x)$. A single-lineage origin starts in the global regime and uses
+Equation~\eqref{eq:origin-condition}.
+
 As for the origin, the conditioned cases require a positive denominator and data satisfying
 the selected event. Without a sample-success condition, $Z_r=C$ and $L_r=N_r/C$.
 The common normalization of $\pi$ cancels in these ratios. This explains why retaining the legacy

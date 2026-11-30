@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<beast version="2.7"
+       namespace="beast.base.core:beast.base.inference:beast.base.inference.distribution:beast.base.inference.operator:beast.base.evolution.tree:beast.base.evolution.alignment:SSE">
+  <run id="mcmc" spec="MCMC" chainLength="200">
+    <state id="state">
+      <stateNode id="useShift" spec="parameter.BooleanParameter">false</stateNode>
+      <stateNode id="slope" spec="parameter.RealParameter">0.1</stateNode>
+    </state>
+    <distribution id="posterior" spec="CompoundDistribution">
+      <!-- Equal prior mass for the two indicator values. The slope has a proper prior in both states. -->
+      <distribution id="slopePrior" spec="Prior" x="@slope"><distr spec="Normal" mean="0" sigma="0.2"/></distribution>
+      <distribution id="quaSSE" spec="QuaSSEDistribution" priorProbAtRootType="Flat" useSubtreeRates="@useShift">
+        <tree id="tree" spec="TreeParser" IsLabelledNewick="true" adjustTipHeights="false"
+              newick="(((A:1,B:1):1,C:2):1,(D:1,E:1):2);"/>
+        <subtreeTaxa spec="TaxonSet"><taxon id="A" spec="Taxon"/><taxon id="C" spec="Taxon"/></subtreeTaxa>
+        <q2mLambda spec="ConstantLinkFn" yV="0.3"/>
+        <q2mMu spec="ConstantLinkFn" yV="0.1"/>
+        <subtreeLambda spec="LinearLinkFn" intercept="0.3" slope="@slope" lower_trait="-1" upper_trait="1"/>
+        <q2d spec="GaussianTipObservationModel" sdNormalQuTrValue="0.1">
+          <quTraits id="traits" spec="parameter.RealParameter" keys="A B C D E" value="-0.2 0.1 -0.1 0.2 0.4"/>
+        </q2d>
+        <grid spec="QuaSSEGrid" tree="@tree" traits="@traits" diffusion="0.05" drift="0"
+              nX="256" dX="0.02" xMid="0" hiLoRatio="2" tc="1" dtMax="0.025" flankWidthScaler="5"/>
+        <dynDt spec="parameter.BooleanParameter" value="true"/>
+      </distribution>
+    </distribution>
+    <operator spec="BitFlipOperator" parameter="@useShift" weight="1"/>
+    <operator spec="RealRandomWalkOperator" parameter="@slope" windowSize="0.15" weight="2"/>
+    <logger fileName="QuaSSE_subtree.log" logEvery="1">
+      <log idref="posterior"/><log idref="quaSSE"/><log idref="useShift"/><log idref="slope"/>
+    </logger>
+    <logger logEvery="50"><log idref="posterior"/></logger>
+  </run>
+</beast>

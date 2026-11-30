@@ -1,5 +1,6 @@
 \documentclass[11pt]{article}
 \input{quasse/shared/preamble}
+\usepackage{tikz}
 \title{QuaSSE: a guide to the model}
 \begin{document}
 \maketitle
@@ -18,6 +19,47 @@ time and diffusion $q$ gives its variance per unit time. Over a forward interval
 the increment has mean $vs$ and variance $qs$. Thus $q$ is not the increment's standard deviation:
 that is $\sqrt{qs}$. Both daughters inherit the parental trait at a split in this model, then evolve
 independently conditional on that starting value.
+
+\subsection{Different rate functions on a designated subtree}
+A clade can have its own speciation or extinction link, or both. Name at least two taxa in
+\texttt{subtreeTaxa}. Their most recent common ancestor (MRCA) on the current tree identifies
+the clade, including descendants omitted from the list. The focal regime starts on the
+\emph{stem}, the entire branch entering the MRCA, and continues through its descendants.
+The split that gives rise to the stem uses the global birth rate. The trait is continuous at
+the shift, and both regimes share the same trait dynamics and sampling process.
+
+\begin{center}
+\begin{tikzpicture}[x=1.65cm,y=0.60cm,
+    focal/.style={blue!60!black,very thick},labeltext/.style={font=\small}]
+  \coordinate (root) at (0,0);
+  \coordinate (abc) at (1.8,1);
+  \coordinate (ab) at (3,2);
+  \draw (root) -- (0,-1.5) -- (2.6,-1.5);
+  \draw (2.6,-1.5) |- (4,-1) node[right] {D};
+  \draw (2.6,-1.5) |- (4,-2) node[right] {E};
+  \draw[focal] (root) |- (abc);
+  \draw[focal] (abc) |- (ab);
+  \draw[focal] (abc) |- (4,0.15) node[right] {C};
+  \draw[focal] (ab) |- (4,2.5) node[right] {A};
+  \draw[focal] (ab) |- (4,1.5) node[right] {B};
+  \fill (root) circle (1.6pt) node[left,labeltext] {global split};
+  \fill[blue!60!black] (abc) circle (1.8pt) node[above left,labeltext] {ABC crown};
+  \node[labeltext,below] at (.9,1) {focal stem};
+\end{tikzpicture}
+\end{center}
+
+Naming A and C selects the heavy branches, including the lineage to B. The
+\href{../../examples/QuaSSE_subtree.xml}{runnable example} compares constant speciation
+throughout the tree with a linear speciation link in ABC. It supplies \texttt{subtreeLambda}
+and inherits the global extinction link by omitting \texttt{subtreeMu}. A Boolean state
+parameter, \texttt{useSubtreeRates}, switches the supplied links on or off together.
+Omit the indicator to fit a fixed split model.
+
+Topology proposals can move the MRCA or change which other taxa descend from it. A fossil
+sampled along the stem marks an observation on the same lineage, so the focal rates apply on
+both sides of that observation. An active shift requires an older bifurcation separating the
+focal lineage from a sister. Trees lacking that bifurcation have zero support with the switch
+on and contribute to the global model with it off.
 
 \section{What is observed?}
 A living lineage may be sampled at the present with probability $\rho$. Fossil observations occur
@@ -67,12 +109,13 @@ node-calculation table states these rules and their density conventions precisel
 BEAST represents a sampled ancestor with a zero-length observation leaf beside the continuing
 lineage; this representation still denotes just one sampling event.
 
-Although $E$ is mathematically the same function of trait and age throughout the tree, the
+Although $E$ is mathematically the same function of trait and age within a regime, the
 implementation advances a separate copy alongside $D$ on each branch. One benefit is that $E$
 is available at the same integration times as $D$, without looking it up by interpolation in
 a separate trajectory. Living tips initialize $E$ at the present; terminal fossils obtain it
 from a separate calculation from the present to their age. Internal branches inherit a
-descendant's copy. The \href{theory.pdf}{theory document}, in its subsection on how branches
+descendant's copy from their own regime. At the parent of the focal stem this is the background
+sister's copy. The \href{theory.pdf}{theory document}, in its subsection on how branches
 carry the no-sample probability, describes the copying rules and their numerical consequences.
 
 This repeats some computation. Different branch histories can lead to slightly different
@@ -96,6 +139,8 @@ The implementation requires a living sample at age zero and does not support fos
 In origin mode, a single living observation is a one-node tree with no root edge; its likelihood
 is propagated from age zero to the separately supplied origin, without a starting birth event.
 
+If the focal stem starts at the root, sampling success on both sides has probability equal to
+the product of the two regime-specific success probabilities given the root trait.
 The default remains root conditioning with any sample on each side. The trait weighting also
 retains the existing convention: at a starting split the effective trait distribution is
 proportional to the specified weights times the birth rate. Flat weights refer to a finite grid
