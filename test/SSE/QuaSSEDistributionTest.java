@@ -1795,6 +1795,15 @@ public class QuaSSEDistributionTest {
                 Assert.assertArrayEquals(coarse, grid.copyX(true), 0);
                 Assert.assertArrayEquals(fine, grid.copyX(false), 0);
             }
+            // Standalone grids can be initialized before the tree likelihood validates observations.
+            RealParameter invalid = new RealParameter();
+            invalid.initByName("keys", "A B", "value", "0 -Infinity");
+            grid.traitsInput.setValue(invalid, grid);
+            Assert.assertTrue(Assert.assertThrows(IllegalArgumentException.class, grid::initAndValidate)
+                    .getMessage().contains("sample 'B'"));
+            grid.traitsInput.setValue(new RealParameter("0 Infinity"), grid);
+            Assert.assertTrue(Assert.assertThrows(IllegalArgumentException.class, grid::initAndValidate)
+                    .getMessage().contains("index 1"));
             grid.traitsInput.setValue(new RealParameter("NaN"), grid);
             Assert.assertTrue(Assert.assertThrows(IllegalArgumentException.class, grid::initAndValidate)
                     .getMessage().contains("at least one measured trait"));

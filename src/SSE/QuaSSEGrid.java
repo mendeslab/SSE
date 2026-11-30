@@ -41,8 +41,8 @@ public class QuaSSEGrid extends CalculationNode {
             throw new IllegalArgumentException("QuaSSEGrid requires exactly one of tree and origin.");
         nXbinsLo = nXInput.get() == null ? 1024 : nXInput.get();
         double[] range = measuredRange();
-        if (range[0] > range[1] && (nXInput.get() == null || dXInput.get() == null || xMidInput.get() == null))
-            throw new IllegalArgumentException("Automatic QuaSSE grid requires at least one measured trait.");
+        if (nXInput.get() == null || dXInput.get() == null || xMidInput.get() == null)
+            validateInitialRange(range);
         // Preserve spacing-only configuration: choose dimensions once from the observed range.
         if (nXInput.get() == null && dXInput.get() != null) {
             double width = (range[1] - range[0]) * rangeMultiplierInput.get();
@@ -167,6 +167,22 @@ public class QuaSSEGrid extends CalculationNode {
         double leftDistance = candidateDrift >= 0 ? growing : opposing;
         double rightDistance = candidateDrift >= 0 ? opposing : growing;
         return new double[] {leftDistance, rightDistance};
+    }
+
+    // An explicit XML grid can initialize before the likelihood. Locate the offending entry
+    // only on failure so diagnostics add no per-proposal scan.
+    private void validateInitialRange(double[] range) {
+        if (range[0] > range[1])
+            throw new IllegalArgumentException("Automatic QuaSSE grid requires at least one measured trait.");
+        if (Double.isFinite(range[0]) && Double.isFinite(range[1])) return;
+
+        RealParameter traits = traitsInput.get();
+        for (int i = 0; i < traits.getDimension(); ++i) {
+            if (!Double.isInfinite(traits.getArrayValue(i))) continue;
+            String entry = traits.keysInput.get() != null && traits.getKeysList().size() == traits.getDimension()
+                    ? "sample '" + traits.getKey(i) + "'" : "grid trait at index " + i;
+            throw new IllegalArgumentException("Infinite trait measurement for " + entry + ".");
+        }
     }
 
     // Both spacing-only bin counts and dynamic bounds use the extrema of the measured entries.
