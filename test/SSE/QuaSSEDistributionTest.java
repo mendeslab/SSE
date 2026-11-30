@@ -2923,9 +2923,25 @@ public class QuaSSEDistributionTest {
 
         on.setValue(true);
         Assert.assertEquals("reactivation", active, state.robustlyCalcPosterior(d), 1e-12);
+
+        // A zero focal slope recovers the global model. Only branches affected by the
+        // focal rate need integration, and rejection should recover all accepted branch rows.
+        d.integrated.clear();
+        state.store(1);
+        slope.setValue(0.0);
+        state.storeCalculationNodes();
+        state.checkCalculationNodesDirtiness();
+        Assert.assertEquals("active slope proposal", unsplit, d.calculateLogP(), 1e-10);
+        Assert.assertFalse(d.integrated.contains(tree.getRoot().getRight().getNr()));
+        state.restore(); state.restoreCalculationNodes(); state.setEverythingDirty(false);
+        Assert.assertEquals(.09, slope.getValue(), 0);
+        d.integrated.clear();
+        Assert.assertEquals("slope rollback", active, d.calculateLogP(), 1e-12);
+        Assert.assertTrue(d.integrated.isEmpty());
+
         Node top = tree.getRoot().getLeft(), left = top.getLeft(), right = top.getRight();
         Node b = left.getRight(), c = right.getLeft();
-        state.store(1);
+        state.store(2);
         tree.startEditing(null);
         left.removeChild(b); right.removeChild(c);
         left.addChild(c); right.addChild(b);
