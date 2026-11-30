@@ -52,7 +52,7 @@
         <startTraitDistribution spec="Normal" mean="0" sigma="1"/>
         <q2mLambda spec="ConstantLinkFn" yV="@lambda"/>
         <q2mMu spec="ConstantLinkFn" yV="@mu"/>
-        <q2d spec="NormalCenteredAtObservedLinkFn" quTraits="@observations" sdNormalQuTrValue="@observationSD"/>
+        <q2d spec="GaussianTipObservationModel" quTraits="@observations" sdNormalQuTrValue="@observationSD"/>
         <grid id="grid" spec="QuaSSEGrid" origin="@origin" traits="@observations" drift="0"
               diffusion="@diffusionVar" nX="4096" dtMax="0.01"/>
         <dynDt spec="parameter.BooleanParameter" value="true"/>

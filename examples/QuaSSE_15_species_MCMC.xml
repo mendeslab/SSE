@@ -47,7 +47,7 @@
         <q2mLambda spec="LogisticFunction" curveYBaseValue="@lambda0" curveMaxY="@lambda1"
                    sigmoidMidpoint="@midpoint" logisticGrowthRate="@steepness"/>
         <q2mMu spec="ConstantLinkFn" yV="@mu"/>
-        <q2d spec="NormalCenteredAtObservedLinkFn">
+        <q2d spec="GaussianTipObservationModel">
           <quTraits id="observedTraits" spec="parameter.RealParameter"
                     keys="sp1 sp2 sp5 sp6 sp7 sp8 sp9 sp10 sp11 sp12 sp13 sp14 sp15 sp16 sp17"
                     value="-0.053845942474322228 -0.37091895712405348 0.59169194709245065 0.14947512522958339 0.46156790938156161 0.2734568016260141 1.7335895874490215 0.38883347418439501 0.4223362483325323 1.5501178711124703 1.1716968145593605 0.72422970882039839 0.84092251329970213 0.19645522661796372 0.48495091957415187"/>

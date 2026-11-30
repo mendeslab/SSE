@@ -77,7 +77,7 @@ The linked fossil guide explains the event equations, BEAST encoding, root condi
 and the repeated E-integration cost. Supplied QuaSSE XMLs use a parser tip-age threshold of 1e−5
 for rounded living-tip lengths; mixed fossil trees must retain `adjustTipHeights="false"`.
 
-QuaSSE can omit `grid` when `q2d` is `NormalCenteredAtObservedLinkFn`: supply likelihood-level
+QuaSSE can omit `grid` when `q2d` is `GaussianTipObservationModel`: supply likelihood-level
 `drift` and `diffusion`. Other links or numerical overrides require an explicit `QuaSSEGrid`,
 taking `traits`, `drift`, `diffusion`, and exactly one time source: `tree` for root conditioning
 or `origin` for origin conditioning. This must reference the likelihood's own tree or origin

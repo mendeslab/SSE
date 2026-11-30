@@ -323,7 +323,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
                 }
                 if (node.isDirectAncestor() && node.getHeight() == 0)
                     throw new IllegalArgumentException("Ancestor observations must have positive age: " + node.getID());
-                if (q2dInput.get() instanceof NormalCenteredAtObservedLinkFn normal
+                if (q2dInput.get() instanceof GaussianTipObservationModel normal
                         && !normal.quTraitsInput.get().getKeysList().contains(node.getID()))
                     throw new IllegalArgumentException("Missing trait observation for sample " + node.getID());
             } else {
@@ -355,8 +355,8 @@ public class QuaSSEDistribution extends QuaSSEProcess {
         if (supplied == null || supplied == automaticGrid) {
             if (driftInput.get() == null || diffusionInput.get() == null)
                 throw new IllegalArgumentException("Without an explicit grid, QuaSSE requires drift and diffusion.");
-            if (!(q2dInput.get() instanceof NormalCenteredAtObservedLinkFn normal))
-                throw new IllegalArgumentException("Automatic grids require NormalCenteredAtObservedLinkFn; "
+            if (!(q2dInput.get() instanceof GaussianTipObservationModel normal))
+                throw new IllegalArgumentException("Automatic grids require GaussianTipObservationModel; "
                         + "supply an explicit grid for other links.");
             if (automaticGrid == null) automaticGrid = new QuaSSEGrid();
             // Reinitialization may switch conditioning modes; clear the previous time source.
@@ -1272,8 +1272,10 @@ public class QuaSSEDistribution extends QuaSSEProcess {
         q2d.refreshParams();
         try {
             if (!hasFossils && !rootNode.isLeaf()
-                    && q2d.getClass() == NormalCenteredAtObservedLinkFn.class) {
-                NormalCenteredAtObservedLinkFn normal = (NormalCenteredAtObservedLinkFn) q2d;
+                    // Custom observation subclasses can depend on inputs absent from the cache key.
+                    && (q2d.getClass() == GaussianTipObservationModel.class
+                    || q2d.getClass() == NormalCenteredAtObservedLinkFn.class)) {
+                GaussianTipObservationModel normal = (GaussianTipObservationModel) q2d;
                 double sd = normal.sdNormalQuTrValueInput.get().getArrayValue();
                 if (model == null || !model.matches(sd)) {
                     Arrays.fill(branches, null);
@@ -1344,7 +1346,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     }
 
     // The caller protects accepted rows before dispatch. A hit leaves both rows and scale intact.
-    private IntConsumer prepareBranch(Node node, NormalCenteredAtObservedLinkFn normal, boolean childChanged) {
+    private IntConsumer prepareBranch(Node node, GaussianTipObservationModel normal, boolean childChanged) {
         int i = node.getNr();
         Branch key = branchKey(node, normal);
         // BEAST dirties the tree and its nodes for a full posterior check. A fixed tree can
@@ -1361,7 +1363,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     }
 
     // Record endpoint geometry, child order and the observation used by the branch cache.
-    private Branch branchKey(Node node, NormalCenteredAtObservedLinkFn normal) {
+    private Branch branchKey(Node node, GaussianTipObservationModel normal) {
         boolean tip = node.isLeaf();
         return new Branch(node.getParent().getNr(), tip ? -1 : node.getLeft().getNr(),
                 tip ? -1 : node.getRight().getNr(), node.getHeight(), node.getParent().getHeight(),

@@ -20,6 +20,7 @@
     <provider classname="SSE.MaskOperatorDist"/>
     <provider classname="SSE.MasqueradeBall"/>
     <provider classname="SSE.MoSSEDistribution"/>
+    <provider classname="SSE.GaussianTipObservationModel"/>
     <provider classname="SSE.NormalCenteredAtObservedLinkFn"/>
     <provider classname="SSE.PriorInitialiser"/>
     <provider classname="SSE.QuaSSEDistribution"/>

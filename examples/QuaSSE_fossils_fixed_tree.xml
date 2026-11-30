@@ -25,7 +25,7 @@
         <q2mLambda spec="LogisticFunction" curveYBaseValue="0.2" curveMaxY="0.3"
                    sigmoidMidpoint="0.0" logisticGrowthRate="1.0"/>
         <q2mMu spec="ConstantLinkFn" yV="0.1"/>
-        <q2d spec="NormalCenteredAtObservedLinkFn" sdNormalQuTrValue="0.1">
+        <q2d spec="GaussianTipObservationModel" sdNormalQuTrValue="0.1">
           <quTraits id="observations" spec="parameter.RealParameter" keys="A B F S" value="-0.2 0.1 0.3 0.0"/>
         </q2d>
         <!-- 7679 useful bins, including preserved boundary strips, cover [-3.75,3.75].

@@ -117,7 +117,7 @@ public class QuaSSEDistributionTest {
     static Double[] x0, y1, y0, r;
     static LogisticFunction lfn;
     static ConstantLinkFn cfn;
-    static NormalCenteredAtObservedLinkFn nfn2Sp, nfn3Sp, nfn15Sp;
+    static GaussianTipObservationModel nfn2Sp, nfn3Sp, nfn15Sp;
 
     @BeforeClass
     public static void setupParameters() {
@@ -217,14 +217,14 @@ public class QuaSSEDistributionTest {
         RealParameter sdNormaQuTraitValue002Rp = new RealParameter(sdNormaQuTraitValue002);
         RealParameter sdNormaQuTraitValue005Rp = new RealParameter(sdNormaQuTraitValue005);
         RealParameter sdNormaQuTraitValue0005Rp = new RealParameter(sdNormaQuTraitValue0005);
-        nfn2Sp = new NormalCenteredAtObservedLinkFn();
+        nfn2Sp = new GaussianTipObservationModel();
         nfn2Sp.initByName("quTraits", quTrait2SpRp, "sdNormalQuTrValue", sdNormaQuTraitValue005Rp);
-        nfn3Sp = new NormalCenteredAtObservedLinkFn();
+        nfn3Sp = new GaussianTipObservationModel();
         nfn3Sp.initByName("quTraits", quTrait3SpRp, "sdNormalQuTrValue", sdNormaQuTraitValue005Rp);
-        nfn15Sp = new NormalCenteredAtObservedLinkFn();
+        nfn15Sp = new GaussianTipObservationModel();
         nfn15Sp.initByName("quTraits", quTrait15SpRp, "sdNormalQuTrValue", sdNormaQuTraitValue002Rp);
 
-        // nfn2 = new NormalCenteredAtObservedLinkFn();
+        // nfn2 = new GaussianTipObservationModel();
         // nfn2.initByName("quTraits", quTraitRp, "sdNormalQuTrValue", sdNormaQuTraitValuerp);
 
         Double[] xMid00 = new Double[] { 0.0 };
@@ -1690,7 +1690,7 @@ public class QuaSSEDistributionTest {
                 "sigmoidMidpoint", new RealParameter(new Double[] { 0.05 }),
                 "logisticGrowthRate", new RealParameter(new Double[] { 20.0 }));
 
-        NormalCenteredAtObservedLinkFn tipLink = new NormalCenteredAtObservedLinkFn();
+        GaussianTipObservationModel tipLink = new GaussianTipObservationModel();
         tipLink.initByName("quTraits", traits,
                 "sdNormalQuTrValue", new RealParameter(new Double[] { 0.05 }));
 
@@ -1820,7 +1820,7 @@ public class QuaSSEDistributionTest {
         LogisticFunction death = new LogisticFunction();
         death.initByName("curveYBaseValue", mu, "curveMaxY", "0.08",
                 "sigmoidMidpoint", "0.05", "logisticGrowthRate", "20");
-        NormalCenteredAtObservedLinkFn tip = new NormalCenteredAtObservedLinkFn();
+        GaussianTipObservationModel tip = new GaussianTipObservationModel();
         tip.initByName("quTraits", traits, "sdNormalQuTrValue", sd);
         QuaSSEGrid grid = new QuaSSEGrid();
         grid.initByName("tree", tree, "traits", traits, "drift", drift, "diffusion", diffusion,
@@ -1852,7 +1852,7 @@ public class QuaSSEDistributionTest {
                         "(sp1:0.11,sp2:0.11);", "Observed");
                 ((ConstantLinkFn) fresh.q2mLambdaInput.get()).initByName("yV", Double.toString(lambda.getValue()));
                 ((LogisticFunction) fresh.q2mMuInput.get()).initByName("curveYBaseValue", Double.toString(.02));
-                NormalCenteredAtObservedLinkFn freshTip = (NormalCenteredAtObservedLinkFn) fresh.q2dInput.get();
+                GaussianTipObservationModel freshTip = (GaussianTipObservationModel) fresh.q2dInput.get();
                 freshTip.initByName("sdNormalQuTrValue", "0.07");
                 freshTip.quTraitsInput.get().setValue(0, .01);
                 Assert.assertEquals(evaluate(fresh), proposed, 1e-12);
@@ -1922,6 +1922,13 @@ public class QuaSSEDistributionTest {
         String xml = new beast.base.parser.XMLProducer().toRawXML(distribution);
         QuaSSEDistribution restored = (QuaSSEDistribution) new beast.base.parser.XMLParser().parseBareFragment(xml, true);
         opened.add(restored);
+        // Older XML must give the same likelihood with either built-in observation class.
+        String legacyXml = xml.replace("GaussianTipObservationModel", "NormalCenteredAtObservedLinkFn");
+        Assert.assertNotEquals(xml, legacyXml);
+        try (QuaSSEDistribution legacy = (QuaSSEDistribution) new beast.base.parser.XMLParser()
+                .parseBareFragment(legacyXml, true)) {
+            Assert.assertEquals(evaluate(restored), evaluate(legacy), 0.0);
+        }
         Assert.assertSame(restored.driftInput.get(), restored.gridInput.get().driftInput.get());
         Assert.assertSame(restored.diffusionInput.get(), restored.gridInput.get().diffusionInput.get());
         Assert.assertArrayEquals(generated.copyX(true), restored.gridInput.get().copyX(true), 0.0);
@@ -2302,7 +2309,7 @@ public class QuaSSEDistributionTest {
                     link.initByName(name, value);
                     links.add(link);
                 } else if (name.equals("sdNormalQuTrValue")) {
-                    NormalCenteredAtObservedLinkFn link = new NormalCenteredAtObservedLinkFn();
+                    GaussianTipObservationModel link = new GaussianTipObservationModel();
                     RealParameter traits = new RealParameter();
                     traits.initByName("value", "0.1", "keys", "tip");
                     link.initByName("quTraits", traits, name, value);
@@ -2365,7 +2372,7 @@ public class QuaSSEDistributionTest {
         traits.initByName("value", "-0.2 0.1 0.3 0.0", "keys", "A B F S");
         LinkFn observation;
         if (gaussian) {
-            NormalCenteredAtObservedLinkFn normal = new NormalCenteredAtObservedLinkFn();
+            GaussianTipObservationModel normal = new GaussianTipObservationModel();
             normal.initByName("quTraits", traits, "sdNormalQuTrValue", new RealParameter("0.1"));
             observation = normal;
         } else observation = new UnitObservation();
@@ -2447,7 +2454,14 @@ public class QuaSSEDistributionTest {
         String newick = "(((A:1,B:1):0.5,F:1.5):0.5,S:2);";
         CountedBranches cached = configure(new CountedBranches());
         fossilDistribution(cached, newick, 1.05, true, 256, .02, .025, 5, 2);
-        if (useWorkers) initBranchWorkers(cached);
+        if (useWorkers) {
+            GaussianTipObservationModel original = (GaussianTipObservationModel) cached.q2dInput.get();
+            NormalCenteredAtObservedLinkFn legacy = new NormalCenteredAtObservedLinkFn();
+            legacy.initByName("quTraits", original.quTraitsInput.get(),
+                    "sdNormalQuTrValue", original.sdNormalQuTrValueInput.get());
+            cached.q2dInput.setValue(legacy, cached);
+            initBranchWorkers(cached);
+        }
         Tree tree = cached.treeInput.get();
         RealParameter rho = cached.presentSamplingProbabilityInput.get();
         State state = new State();
@@ -2792,7 +2806,7 @@ public class QuaSSEDistributionTest {
                 "conditionOnRhoSampling", true, "fossilSamplingRate", new RealParameter("0"));
         RealParameter traits = new RealParameter();
         traits.initByName("value", "-0.2", "keys", "A");
-        NormalCenteredAtObservedLinkFn observation = (NormalCenteredAtObservedLinkFn) d.q2dInput.get();
+        GaussianTipObservationModel observation = (GaussianTipObservationModel) d.q2dInput.get();
         observation.quTraitsInput.setValue(traits, observation);
         observation.initAndValidate();
         QuaSSEGrid oldGrid = d.gridInput.get();
