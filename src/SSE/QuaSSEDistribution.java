@@ -10,6 +10,7 @@ import beast.base.evolution.tree.Tree;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.LinkedHashSet;
 import java.util.Random;
 import java.util.function.IntConsumer;
 import beast.base.inference.distribution.ParametricDistribution;
@@ -201,6 +202,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
 
         // Release any existing or newly allocated FFT resources if initialization fails.
         try {
+            validateObservations(treeInput.get());
             initializeGrid();
             super.initAndValidate(); // read dimensions and allocate FFT resources
             if (!refreshSamplingParameters())
@@ -306,13 +308,37 @@ public class QuaSSEDistribution extends QuaSSEProcess {
                 && presentSamplingProbability >= 0 && presentSamplingProbability <= 1;
     }
 
+    // Match labels before inspecting values: NaN marks an unmeasured sample, so its key still counts.
+    // Checking before grid construction also prevents measurements from other trees setting the range.
+    private void validateObservations(Tree samplingTree) {
+        if (!(q2dInput.get() instanceof GaussianTipObservationModel observations)) return;
+        RealParameter traits = observations.quTraitsInput.get();
+        List<String> keys = traits.getKeysList();
+        var unmatched = new LinkedHashSet<>(keys);
+        for (Node node : samplingTree.getNodesAsArray()) {
+            if (node.isLeaf() && !unmatched.remove(node.getID()))
+                throw new IllegalArgumentException("Missing trait key for sample '" + node.getID() + "'.");
+        }
+        if (!unmatched.isEmpty())
+            throw new IllegalArgumentException("quTraits contains taxon '" + unmatched.iterator().next()
+                    + "', which is absent from the tree.");
+
+        boolean hasMeasurement = false;
+        for (int i = 0; i < keys.size(); ++i) {
+            double value = traits.getArrayValue(i);
+            if (Double.isInfinite(value))
+                throw new IllegalArgumentException("Infinite trait measurement for sample '" + keys.get(i) + "'.");
+            if (!Double.isNaN(value)) hasMeasurement = true;
+        }
+        if (!hasMeasurement)
+            throw new IllegalArgumentException("QuaSSE requires at least one measured trait among sampled taxa.");
+    }
+
     // BEAST represents an ancestor observation by an exactly zero-length leaf, not a unary node.
     // Validate that encoding before using binary-node helpers; repeat after tree proposals.
     private void validateSamplingTree() {
         hasFossils = hasTerminalFossils = hasBifurcations = false;
-        boolean hasLivingSample = false, hasMeasurement = false;
-        GaussianTipObservationModel observations = q2dInput.get() instanceof GaussianTipObservationModel normal
-                ? normal : null;
+        boolean hasLivingSample = false;
         for (Node node : tree.getNodesAsArray()) {
             if (!Double.isFinite(node.getHeight()) || node.getHeight() < 0
                     || (!node.isRoot() && node.getHeight() > node.getParent().getHeight()))
@@ -325,11 +351,6 @@ public class QuaSSEDistribution extends QuaSSEProcess {
                 }
                 if (node.isDirectAncestor() && node.getHeight() == 0)
                     throw new IllegalArgumentException("Ancestor observations must have positive age: " + node.getID());
-                if (observations != null) {
-                    if (!observations.quTraitsInput.get().getKeysList().contains(node.getID()))
-                        throw new IllegalArgumentException("Missing trait key for sample " + node.getID());
-                    if (observations.observationFor(node.getID()) != null) hasMeasurement = true;
-                }
             } else {
                 if (!node.isFake()) hasBifurcations = true;
                 if (node.getChildCount() != 2)
@@ -338,8 +359,6 @@ public class QuaSSEDistribution extends QuaSSEProcess {
                     throw new IllegalArgumentException("Ambiguous pair of ancestor leaves at node " + node.getID());
             }
         }
-        if (observations != null && !hasMeasurement)
-            throw new IllegalArgumentException("QuaSSE requires at least one measured trait among sampled taxa.");
         if (conditionOnRoot && (tree.getRoot().isLeaf() || tree.getRoot().isFake()))
             throw new IllegalArgumentException("QuaSSE requires an ordinary bifurcating root, without a stem.");
         if (conditionOnRoot && conditionOnRhoSampling
@@ -1248,13 +1267,15 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     public synchronized double calculateLogP() {
 
         tree = treeInput.get();
-        if (!refreshSamplingParameters() || !refreshStartingAge() || !refreshGrid())
+        if (!refreshSamplingParameters() || !refreshStartingAge())
             return logP = Double.NEGATIVE_INFINITY;
         try {
+            validateObservations(tree);
             validateSamplingTree();
         } catch (IllegalArgumentException invalidTree) {
             return logP = Double.NEGATIVE_INFINITY;
         }
+        if (!refreshGrid()) return logP = Double.NEGATIVE_INFINITY;
         if ((hasFossils && fossilSamplingRate == 0) || presentSamplingProbability == 0)
             return logP = Double.NEGATIVE_INFINITY;
 

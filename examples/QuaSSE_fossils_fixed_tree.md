@@ -49,7 +49,7 @@ Unary nodes, multifurcations, ambiguous pairs of ancestor leaves, and present-da
 are not supported. A sampling-event root is supported only in origin mode, not in this example.
 No tree operators should be added to this fixed-tree example.
 
-Give every sample a key in `quTraits`, including sampled ancestors. For example,
+The keys in `quTraits` must match the sample labels in the tree, including sampled ancestors. For example,
 `keys="A B F S" value="-0.2 0.1 NaN 0.0"` marks F as unmeasured. Its fossil sampling event still
 contributes to the likelihood. At least one sample in the tree must have a finite measurement.
 

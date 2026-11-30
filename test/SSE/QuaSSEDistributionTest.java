@@ -36,6 +36,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static SSE.SSEUtils.everyOtherToHeadInPlace;
@@ -1930,6 +1931,18 @@ public class QuaSSEDistributionTest {
         Assert.assertThrows(IllegalArgumentException.class, distribution::initAndValidate);
         distribution.q2dInput.setValue(normal, distribution);
         distribution.initAndValidate();
+        // A supplied key is a taxon even when its measurement is missing. Neither case may set the grid range.
+        GaussianTipObservationModel gaussian = (GaussianTipObservationModel) normal;
+        RealParameter matched = gaussian.quTraitsInput.get();
+        for (String extra : new String[]{"10000", "NaN"}) {
+            RealParameter unmatched = new RealParameter();
+            unmatched.initByName("keys", "sp1 sp2 other", "value", "NaN NaN " + extra);
+            gaussian.initByName("quTraits", unmatched);
+            Assert.assertTrue(Assert.assertThrows(IllegalArgumentException.class, distribution::initAndValidate)
+                    .getMessage().contains("'other', which is absent"));
+        }
+        gaussian.initByName("quTraits", matched);
+        distribution.initAndValidate();
         QuaSSEGrid generated = distribution.gridInput.get();
         distribution.gridInput.setValue(explicit, distribution);
         distribution.initAndValidate();
@@ -2388,6 +2401,15 @@ public class QuaSSEDistributionTest {
         }
     }
 
+    // Select each test sample's usual measurement. Sorting keeps indexed proposals reproducible.
+    private static RealParameter fossilTraits(Tree tree) {
+        Map<String, Double> measurements = Map.of("A", -0.2, "B", 0.1, "F", 0.3, "S", 0.0);
+        List<String> keys = tree.getExternalNodes().stream().map(Node::getID).sorted().toList();
+        RealParameter traits = new RealParameter();
+        traits.initByName("keys", String.join(" ", keys), "value", keys.stream().map(measurements::get).toList());
+        return traits;
+    }
+
     // Use independent inputs and the documented fossil grid, with optional real trait observations.
     // Package access allows the temporary refinement study to reuse these model definitions.
     QuaSSEDistribution fossilDistribution(String newick, double tc, boolean gaussian, int nX,
@@ -2400,8 +2422,7 @@ public class QuaSSEDistributionTest {
             double tc, boolean gaussian, int nX, double dx, double dt, double support, int ratio, Object... options) {
         TreeParser tree = new TreeParser();
         tree.initByName("newick", newick, "IsLabelledNewick", true, "adjustTipHeights", false, "threshold", 1e-5);
-        RealParameter traits = new RealParameter();
-        traits.initByName("value", "-0.2 0.1 0.3 0.0", "keys", "A B F S");
+        RealParameter traits = fossilTraits(tree);
         LinkFn observation;
         if (gaussian) {
             GaussianTipObservationModel normal = new GaussianTipObservationModel();
@@ -2520,6 +2541,8 @@ public class QuaSSEDistributionTest {
         cached.integrated.clear();
         Assert.assertEquals(missing, cached.calculateLogP(), 0);
         Assert.assertTrue(cached.integrated.isEmpty());
+        traits.setValue(1, Double.NEGATIVE_INFINITY);
+        Assert.assertEquals(Double.NEGATIVE_INFINITY, cached.calculateLogP(), 0);
         for (int i = 1; i < traits.getDimension(); ++i) traits.setValue(i, Double.NaN);
         Assert.assertEquals(Double.NEGATIVE_INFINITY, cached.calculateLogP(), 0);
         state.restore();
@@ -2862,11 +2885,6 @@ public class QuaSSEDistributionTest {
         QuaSSEDistribution d = fossilDistribution("A;", 0, true, 1024, .01, .01, 5, 4,
                 "conditionOnRoot", false, "origin", origin, "startTraitDistribution", prior,
                 "conditionOnRhoSampling", true, "fossilSamplingRate", new RealParameter("0"));
-        RealParameter traits = new RealParameter();
-        traits.initByName("value", "-0.2", "keys", "A");
-        GaussianTipObservationModel observation = (GaussianTipObservationModel) d.q2dInput.get();
-        observation.quTraitsInput.setValue(traits, observation);
-        observation.initAndValidate();
         QuaSSEGrid oldGrid = d.gridInput.get();
         d.gridInput.setValue(null, d);
         d.driftInput.setValue(oldGrid.driftInput.get(), d);
@@ -2894,7 +2912,7 @@ public class QuaSSEDistributionTest {
                 QuaSSEDistribution fresh = fossilDistribution("A;", 0, true, 1024, .01, .01, 5, 4,
                         "conditionOnRoot", false, "origin", new RealParameter(Double.toString(age)),
                         "startTraitDistribution", prior, "conditionOnRhoSampling", true,
-                        "fossilSamplingRate", new RealParameter("0"), "q2d", observation);
+                        "fossilSamplingRate", new RealParameter("0"));
                 fresh.gridInput.setValue(null, fresh);
                 fresh.driftInput.setValue(new RealParameter("-0.2"), fresh);
                 fresh.diffusionInput.setValue(new RealParameter("0.07"), fresh);
@@ -3399,30 +3417,37 @@ public class QuaSSEDistributionTest {
     public void testFossilTreeValidation() {
         QuaSSEDistribution distribution = fossilDistribution("(A:2,F:1.5);", 0, true,
                 2048, 3.75 / 959, 1.0 / 64, Math.sqrt(80), 2);
-        // Finite entries for B and S cannot supply measurements for the sampled taxa A and F.
-        RealParameter traits = ((GaussianTipObservationModel) distribution.q2dInput.get()).quTraitsInput.get();
+        GaussianTipObservationModel observations = (GaussianTipObservationModel) distribution.q2dInput.get();
+        RealParameter traits = observations.quTraitsInput.get();
         traits.setValue(0, Double.NaN);
-        traits.setValue(2, Double.NaN);
+        traits.setValue(1, Double.NaN);
         Assert.assertTrue(Assert.assertThrows(IllegalArgumentException.class, distribution::initAndValidate)
                 .getMessage().contains("at least one measured trait"));
         traits.setValue(0, -0.2);
-        traits.setValue(2, Double.POSITIVE_INFINITY);
+        traits.setValue(1, Double.POSITIVE_INFINITY);
         Assert.assertTrue(Assert.assertThrows(IllegalArgumentException.class, distribution::initAndValidate)
-                .getMessage().contains("F"));
-        traits.setValue(2, 0.3);
-        String[] invalidTrees = {"(A:2);", "(A:2,B:2,F:1.5);", "(S:0,A:2);",
-                "(A:2,(F:0,S:0):1);", "(A:2,missing:1.5);"};
-        String[] reasons = {"binary", "binary", "ordinary bifurcating root", "Ambiguous", "Missing trait"};
+                .getMessage().contains("sample 'F'"));
+        traits.setValue(1, 0.3);
+        RealParameter incomplete = new RealParameter();
+        incomplete.initByName("keys", "A", "value", "NaN");
+        observations.initByName("quTraits", incomplete);
+        Assert.assertTrue(Assert.assertThrows(IllegalArgumentException.class, distribution::initAndValidate)
+                .getMessage().contains("Missing trait key for sample 'F'"));
+
+        String[] invalidTrees = {"(A:2);", "(A:2,B:2,F:1.5);", "(S:0,A:2);", "(A:2,(F:0,S:0):1);"};
+        String[] reasons = {"binary", "binary", "ordinary bifurcating root", "Ambiguous"};
         for (int i = 0; i < invalidTrees.length; ++i) {
             TreeParser tree = new TreeParser();
             tree.initByName("newick", invalidTrees[i], "IsLabelledNewick", true,
                     "adjustTipHeights", false, "singlechild", true, "binarizeMultifurcations", false);
+            observations.initByName("quTraits", fossilTraits(tree));
             distribution.treeInput.setValue(tree, distribution);
             distribution.gridInput.get().treeInput.setValue(tree, distribution.gridInput.get());
             IllegalArgumentException error = Assert.assertThrows(IllegalArgumentException.class,
                     distribution::initAndValidate);
             Assert.assertTrue(error.getMessage(), error.getMessage().contains(reasons[i]));
         }
+        observations.initByName("quTraits", traits);
         Tree tree = new TreeParser("(A:2,F:1.5);", false, false, true, 0);
         distribution.treeInput.setValue(tree, distribution);
         distribution.gridInput.get().treeInput.setValue(tree, distribution.gridInput.get());
