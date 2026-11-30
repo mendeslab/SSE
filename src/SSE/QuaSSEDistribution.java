@@ -7,6 +7,10 @@ import beast.base.inference.State;
 import beast.base.inference.parameter.RealParameter;
 import beast.base.evolution.tree.Node;
 import beast.base.evolution.tree.Tree;
+import beast.base.evolution.tree.TreeUtils;
+import beast.base.evolution.alignment.TaxonSet;
+import beast.base.inference.parameter.BooleanParameter;
+import java.util.Set;
 
 import java.util.Arrays;
 import java.util.List;
@@ -83,14 +87,53 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     final public Input<LinkFn> q2mMuInput = new Input<>("q2mMu", "Function converting quantitative trait into mu parameter.", Input.Validate.REQUIRED);
     final public Input<LinkFn> q2dInput = new Input<>("q2d", "Function converting quantitative trait into initial D values.", Input.Validate.REQUIRED);
 
+    public final Input<TaxonSet> subtreeTaxaInput = new Input<>("subtreeTaxa", "Taxa whose MRCA designates the focal stem and clade.");
+    public final Input<LinkFn> subtreeLambdaInput = new Input<>("subtreeLambda", "Optional speciation link on the focal lineage.");
+    public final Input<LinkFn> subtreeMuInput = new Input<>("subtreeMu", "Optional extinction link on the focal lineage.");
+    public final Input<BooleanParameter> useSubtreeRatesInput = new Input<>("useSubtreeRates",
+            "Activate both supplied subtree links; defaults to true with subtreeTaxa.");
+
     // dimension state
     protected int nDimensions = 2;
     protected int nDimensionsE = 1;
     protected int nDimensionsD = 1;
 
-    // macroevo state (for propagate in t)
-    protected double[] birthRatesLo, deathRatesLo, birthRatesHi, deathRatesHi; // macroevol parameters
-    protected LinkFn q2mLambda, q2mMu, q2d;
+    // The four arrays for one regime travel together through Java and native integration.
+    // Inherited links share the corresponding global arrays. Refresh only between traversals.
+    private final class Rates {
+        final LinkFn lambda, mu;
+        double[] birthLo, birthHi, deathLo, deathHi;
+
+        Rates(LinkFn lambda, LinkFn mu) {
+            this.lambda = lambda;
+            this.mu = mu;
+        }
+
+        // A shared link may already be clean following another consumer's parameter refresh.
+        void refresh() {
+            if (lambda != null) lambda.refreshParams();
+            if (mu != null) mu.refreshParams();
+            birthLo = lambda == null ? global.birthLo : evaluate(lambda, xLo, birthLo);
+            birthHi = lambda == null ? global.birthHi : evaluate(lambda, xHi, birthHi);
+            deathLo = mu == null ? global.deathLo : evaluate(mu, xLo, deathLo);
+            deathHi = mu == null ? global.deathHi : evaluate(mu, xHi, deathHi);
+        }
+
+        private double[] evaluate(LinkFn link, double[] x, double[] previous) {
+            double[] output = previous != null && previous.length == x.length ? previous : new double[x.length];
+            return link.getY(x, output, true);
+        }
+    }
+
+    private Rates global, focal;
+    private LinkFn q2d;
+    private Set<String> anchors;
+    private boolean[] focalBranches;
+    private Node focalStem;
+
+    private Rates ratesAt(int node) {
+        return focalStem != null && focalBranches[node] ? focal : global;
+    }
 
     // state that matters directly for calculateLogP
     private double[][][] esDsLo, esDsHi; // first dimension are nodes, second is Es and Ds, third is each E (or D) along X ruler
@@ -101,33 +144,40 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     // A key describes the ordinary branch ending at its parent's age. The child visit results
     // additionally certify that both inputs to this merge still represent the same subtrees.
     private record Branch(int parent, int left, int right, double start, double end,
-                          String taxon, Double observation) {}
+                          String taxon, Double observation, boolean focal) {}
 
     // Compare numerical inputs: a shared link can be clean after another consumer refreshes it,
     // and a restored grid can have equal coordinates under a different revision number.
     private final class BranchModel {
-        final double[] lo = xLo.clone(), hi = xHi.clone(), birthLo = birthRatesLo.clone(), birthHi = birthRatesHi.clone();
-        final double[] deathLo = deathRatesLo.clone(), deathHi = deathRatesHi.clone();
+        final double[] lo = xLo.clone(), hi = xHi.clone();
+        final double[] birthLo, birthHi, deathLo, deathHi;
         final int[] paddingLo = nLeftNRightFlanksLo.clone(), paddingHi = nLeftNRightFlanksHi.clone();
         final int[] transfer = hiLoIdxs4Transfer.clone();
         final double dx = dXbin, split = tc, step = dtMax, drift = grid.getDrift(), diffusion = grid.getDiffusion();
         final double psi = fossilSamplingRate, rho = presentSamplingProbability, sd;
 
-        BranchModel(double sd) { this.sd = sd; }
+        // Snapshot numerical curves, including links inherited from the other regime.
+        BranchModel(double sd, Rates rates) {
+            this.sd = sd;
+            birthLo = rates.birthLo.clone();
+            birthHi = rates.birthHi.clone();
+            deathLo = rates.deathLo.clone();
+            deathHi = rates.deathHi.clone();
+        }
 
-        // All branches share the grid, transport, rates, and observation error.
-        boolean matches(double observationSD) {
+        // Branches in this regime share the grid, transport, rates, and observation error.
+        boolean matches(double observationSD, Rates rates) {
             return sd == observationSD && psi == fossilSamplingRate && rho == presentSamplingProbability
                     && dx == dXbin && split == tc && step == dtMax && drift == grid.getDrift()
                     && diffusion == grid.getDiffusion() && Arrays.equals(lo, xLo) && Arrays.equals(hi, xHi)
                     && Arrays.equals(paddingLo, nLeftNRightFlanksLo) && Arrays.equals(paddingHi, nLeftNRightFlanksHi)
                     && Arrays.equals(transfer, hiLoIdxs4Transfer)
-                    && Arrays.equals(birthLo, birthRatesLo) && Arrays.equals(birthHi, birthRatesHi)
-                    && Arrays.equals(deathLo, deathRatesLo) && Arrays.equals(deathHi, deathRatesHi);
+                    && Arrays.equals(birthLo, rates.birthLo) && Arrays.equals(birthHi, rates.birthHi)
+                    && Arrays.equals(deathLo, rates.deathLo) && Arrays.equals(deathHi, rates.deathHi);
         }
     }
 
-    private BranchModel model, storedModel;
+    private BranchModel model, storedModel, focalModel, storedFocalModel;
     private Branch[] branches, storedBranches;
     private double[] storedScales;
     private double[][][] spareLo, spareHi;
@@ -138,6 +188,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     public void store() {
         super.store();
         storedModel = model;
+        storedFocalModel = focalModel;
         storedBranches = branches.clone();
         storedScales = logNormalizationFactors.clone();
         Arrays.fill(switched, false);
@@ -180,6 +231,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
             branches = storedBranches;
             logNormalizationFactors = storedScales;
             model = storedModel;
+            focalModel = storedFocalModel;
         }
         releaseSnapshot();
     }
@@ -195,6 +247,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
         storedBranches = null;
         storedScales = null;
         storedModel = null;
+        storedFocalModel = null;
     }
 
     @Override
@@ -228,14 +281,8 @@ public class QuaSSEDistribution extends QuaSSEProcess {
 
             logNormalizationFactors = new double[nNodes];
 
-            q2mLambda = q2mLambdaInput.get();
-            birthRatesLo = new double[nUsefulXbinsLo];
-            birthRatesHi = new double[nUsefulXbinsHi];
-
-            q2mMu = q2mMuInput.get();
-            deathRatesLo = new double[nUsefulXbinsLo];
-            deathRatesHi = new double[nUsefulXbinsHi];
-
+            global = new Rates(q2mLambdaInput.get(), q2mMuInput.get());
+            configureSubtree();
             q2d = q2dInput.get();
 
             scratchLo = new double[nNodes][nDimensions][2 * nXbinsLo]; // for real and complex part after FFT using JTransforms
@@ -247,7 +294,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
             initializeEsDs(nNodes, nDimensionsFFT, nXbinsLo, nXbinsHi);
 
             populateTipsEsDs(nDimensionsFFT, nXbinsHi, true, false);
-            model = null;
+            model = focalModel = null;
             releaseSnapshot();
             branches = new Branch[nNodes];
             spareLo = new double[nNodes][][];
@@ -431,16 +478,46 @@ public class QuaSSEDistribution extends QuaSSEProcess {
         workspaces = null;
     }
 
+    // Validate fixed XML inputs even if the sampled indicator starts off.
+    private void configureSubtree() {
+        TaxonSet taxa = subtreeTaxaInput.get();
+        BooleanParameter enabled = useSubtreeRatesInput.get();
+        boolean override = subtreeLambdaInput.get() != null || subtreeMuInput.get() != null;
+        if ((taxa != null) != override || (taxa == null && enabled != null))
+            throw new IllegalArgumentException("Supply subtreeTaxa with subtreeLambda and/or subtreeMu.");
+        if (enabled != null && enabled.getDimension() != 1)
+            throw new IllegalArgumentException("useSubtreeRates must be a scalar.");
+        anchors = taxa == null ? Set.of() : new LinkedHashSet<>(taxa.asStringList());
+        if (taxa != null && (anchors.size() < 2 || anchors.size() != taxa.asStringList().size()
+                || !Arrays.asList(tree.getTaxaNames()).containsAll(anchors)))
+            throw new IllegalArgumentException("subtreeTaxa must name at least two distinct sampled taxa in the tree.");
+        focal = override ? new Rates(subtreeLambdaInput.get(), subtreeMuInput.get()) : null;
+        focalBranches = override ? new boolean[tree.getNodeCount()] : null;
+        // BEAST can restore a different tree or switch after parsing the XML.
+        // Resolve the stem in calculateLogP() with the state being evaluated.
+        focalStem = null;
+    }
+
+    // Walk back over observations on the same lineage: a sampled ancestor divides a BEAST
+    // edge but does not create a biological split. Re-resolve after topology moves and rejection.
+    private boolean locateSubtree() {
+        focalStem = null;
+        if (focal == null || (useSubtreeRatesInput.get() != null && !useSubtreeRatesInput.get().getValue()))
+            return true;
+        Node stem = TreeUtils.getCommonAncestorNode(tree, anchors);
+        if (stem == null) return false;
+        while (!stem.isRoot() && stem.getParent().isFake()) stem = stem.getParent();
+        if (stem.isRoot()) return false;
+        focalStem = stem;
+        Arrays.fill(focalBranches, false);
+        for (Node node : stem.getAllChildNodesAndSelf()) focalBranches[node.getNr()] = true;
+        return true;
+    }
+
     @Override
     public void populateMacroevolParams() {
-        // Refresh once, then populate both rulers. Another likelihood may share the link and have
-        // already refreshed its scalars; that must not prevent refreshing this likelihood's arrays.
-        q2mLambda.refreshParams();
-        q2mMu.refreshParams();
-        birthRatesLo = q2mLambda.getY(xLo, birthRatesLo, true);
-        birthRatesHi = q2mLambda.getY(xHi, birthRatesHi, true);
-        deathRatesLo = q2mMu.getY(xLo, deathRatesLo, true);
-        deathRatesHi = q2mMu.getY(xHi, deathRatesHi, true);
+        global.refresh();
+        if (focalStem != null) focal.refresh();
     }
 
     @Override
@@ -516,7 +593,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
             // E is independent of the observed subtree. Restart at the present for every fossil,
             // using the same steps and transport as pruning, but without likelihood normalization.
             boolean lowRes = tip.getHeight() >= tc;
-            double[] e = probabilityAtAge(tip.getHeight(), fossilSamplingRate);
+            double[] e = probabilityAtAge(tip.getHeight(), fossilSamplingRate, ratesAt(nodeIdx));
             double[][] rows = (lowRes ? esDsLo : esDsHi)[nodeIdx];
             System.arraycopy(e, 0, rows[0], 0, e.length);
             // A terminal non-removing fossil contributes ψ g E: its continuation is unobserved.
@@ -556,7 +633,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
 
     // E and Q share the same equation: Q uses zero sampling rate because fossils do not remove
     // lineages. Restart from 1-rho; transfer at tc before evaluating an endpoint exactly at tc.
-    private double[] probabilityAtAge(double age, double samplingRate) {
+    private double[] probabilityAtAge(double age, double samplingRate, Rates rates) {
         ensureProbabilityWorkspace();
         Arrays.fill(fossilELo[0], 0);
         Arrays.fill(fossilEHi[0], 0);
@@ -566,13 +643,13 @@ public class QuaSSEDistribution extends QuaSSEProcess {
         for (int i = 0; i < useful; ++i) initial[0][2 * i] = 1 - presentSamplingProbability;
         if (tc > 0) {
             integrateSegment(fossilEHi, scratchEHi, fftBufferEHi, Math.min(age, tc),
-                    true, dtMax, false, false, nativeEHi, samplingRate, null);
+                    true, dtMax, false, false, nativeEHi, samplingRate, null, rates);
             if (lowRes)
                 SSEUtils.hiToLoTransferInPlace(fossilEHi[0], fossilELo[0], hiLoIdxs4Transfer, false);
         }
         if (lowRes)
             integrateSegment(fossilELo, scratchELo, fftBufferELo, age - tc,
-                    true, dtMax, true, false, nativeELo, samplingRate, null);
+                    true, dtMax, true, false, nativeELo, samplingRate, null, rates);
         return (lowRes ? fossilELo : fossilEHi)[0];
     }
 
@@ -845,7 +922,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
             spectrumCopy = lowRes ? workspace.spectrumLo : workspace.spectrumHi;
         }
         integrateSegment(rows, scratch, (lowRes ? fftBufferEsDsLo : fftBufferEsDsHi)[nodeIdx],
-                length, dynamicallyAdjust, maxDt, lowRes, forceRecalcKernel, owner, fossilSamplingRate, spectrumCopy);
+                length, dynamicallyAdjust, maxDt, lowRes, forceRecalcKernel, owner, fossilSamplingRate, spectrumCopy, ratesAt(nodeIdx));
         logNormalizationFactors[nodeIdx] += normalizeDs(nodeIdx, lowRes, jtransforms);
     }
 
@@ -853,7 +930,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     // This shares timestep selection, kernels and Strang ordering without inventing a D row for E.
     private void integrateSegment(double[][] rows, double[][] scratch, double[][] transformed,
             double length, boolean dynamicallyAdjust, double maxDt, boolean lowRes, boolean force,
-            QuaSSENativeIntegrator owner, double samplingRate, double[] spectrumCopy) {
+            QuaSSENativeIntegrator owner, double samplingRate, double[] spectrumCopy, Rates rates) {
         if (length == 0) return;
         double intervals = dynamicallyAdjust ? Math.ceil(length / maxDt) : Math.floor(length / maxDt);
         double dt = dynamicallyAdjust ? length / intervals : maxDt;
@@ -873,11 +950,11 @@ public class QuaSSEDistribution extends QuaSSEProcess {
         }
         if (owner != null && Double.isFinite(intervals) && intervals >= 0
                 && intervals <= Integer.MAX_VALUE && intervals == Math.rint(intervals)) {
-            integrateNativeSegment(rows, owner, dt, (int) intervals, lowRes, samplingRate, spectrum);
+            integrateNativeSegment(rows, owner, dt, (int) intervals, lowRes, samplingRate, spectrum, rates);
         } else {
             // Compatibility: preserve the existing int-loop limitation outside JNI's step-count range.
             for (int i = 0; i < intervals; ++i)
-                integrateStep(rows, scratch, transformed, dt, lowRes, owner, samplingRate, spectrum);
+                integrateStep(rows, scratch, transformed, dt, lowRes, owner, samplingRate, spectrum, rates);
         }
     }
 
@@ -944,11 +1021,11 @@ public class QuaSSEDistribution extends QuaSSEProcess {
         if (nodeHeight < tc) {
             esDs = esDsHi;
             nUsefulXbinAtRightRes = nUsefulXbinsHi;
-            birthRatesAtRightRes = birthRatesHi;
+            birthRatesAtRightRes = ratesAt(nodeIdx).birthHi;
         } else {
             esDs = esDsLo;
             nUsefulXbinAtRightRes = nUsefulXbinsLo;
-            birthRatesAtRightRes = birthRatesLo;
+            birthRatesAtRightRes = ratesAt(nodeIdx).birthLo;
         }
 
         // debugging
@@ -958,14 +1035,17 @@ public class QuaSSEDistribution extends QuaSSEProcess {
         // System.out.println("D's right before merging = " + Arrays.toString(esDs[rightChildIdx][1]));
         // System.out.println("Birth rates = " + Arrays.toString(birthRatesAtRightRes));
 
+        // The birth belongs to the parent lineage. At a shift, the background sister supplies
+        // E for continuing into the past; both daughter D values retain their own history.
+        int eChild = leftChild == focalStem ? rightChildIdx : leftChildIdx;
         // proper merging
         for (int i=0, j=0; i<(esDs[nodeIdx][0].length/2); ++i, j+=2) {
             if (i < nUsefulXbinAtRightRes) {
                 if (jtransforms) {
-                    esDs[nodeIdx][0][i] = esDs[leftChildIdx][0][i]; // E's
+                    esDs[nodeIdx][0][i] = esDs[eChild][0][i]; // E's
                     esDs[nodeIdx][1][i] = esDs[leftChildIdx][1][i] * esDs[rightChildIdx][1][i] * birthRatesAtRightRes[i]; // D's
                 } else {
-                    esDs[nodeIdx][0][j] = esDs[leftChildIdx][0][j]; // E's
+                    esDs[nodeIdx][0][j] = esDs[eChild][0][j]; // E's
                     esDs[nodeIdx][1][j] = esDs[leftChildIdx][1][j] * esDs[rightChildIdx][1][j] * birthRatesAtRightRes[i]; // D's
                 }
             }
@@ -1059,10 +1139,10 @@ public class QuaSSEDistribution extends QuaSSEProcess {
 
     // Copy current inputs into the supplied native owner; owners cache storage, not model state.
     private void integrateNativeSegment(double[][] rows, QuaSSENativeIntegrator owner,
-            double dt, int steps, boolean lowRes, double samplingRate, double[] spectrum) {
+            double dt, int steps, boolean lowRes, double samplingRate, double[] spectrum, Rates rates) {
         int[] flanks = lowRes ? nLeftNRightFlanksLo : nLeftNRightFlanksHi;
-        owner.integrateSegment(rows, lowRes ? birthRatesLo : birthRatesHi,
-                lowRes ? deathRatesLo : deathRatesHi, spectrum,
+        owner.integrateSegment(rows, lowRes ? rates.birthLo : rates.birthHi,
+                lowRes ? rates.deathLo : rates.deathHi, spectrum,
                 samplingRate, dt, steps, flanks[0], flanks[1]);
     }
 
@@ -1071,43 +1151,37 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     protected void doIntegrateInPlace(int nodeIdx, double dt, boolean lowRes) {
         integrateStep((lowRes ? esDsLo : esDsHi)[nodeIdx], (lowRes ? scratchLo : scratchHi)[nodeIdx],
                 (lowRes ? fftBufferEsDsLo : fftBufferEsDsHi)[nodeIdx], dt, lowRes, lowRes ? nativeLo : nativeHi,
-                fossilSamplingRate, lowRes ? fftFYLo : fftFYHi);
+                fossilSamplingRate, lowRes ? fftFYLo : fftFYHi, ratesAt(nodeIdx));
     }
 
     // Strang splitting: reaction half-steps surround transport with the prepared full-dt kernel.
     private void integrateStep(double[][] rows, double[][] scratch, double[][] transformed,
-            double dt, boolean lowRes, QuaSSENativeIntegrator owner, double samplingRate, double[] spectrum) {
+            double dt, boolean lowRes, QuaSSENativeIntegrator owner, double samplingRate, double[] spectrum, Rates rates) {
         if (owner != null) {
-            integrateNativeSegment(rows, owner, dt, 1, lowRes, samplingRate, spectrum);
+            integrateNativeSegment(rows, owner, dt, 1, lowRes, samplingRate, spectrum, rates);
             return;
         }
-        propagateReaction(rows, scratch, dt / 2, lowRes, false, samplingRate);
+        propagateReaction(rows, scratch, dt / 2, lowRes, false, samplingRate, rates);
         propagateXInPlace(rows, transformed, scratch, lowRes);
-        propagateReaction(rows, scratch, dt / 2, lowRes, false, samplingRate);
+        propagateReaction(rows, scratch, dt / 2, lowRes, false, samplingRate, rates);
     }
 
     @Override
     public void propagateTInPlace(double[][] esDsAtNode, double[][] scratchAtNode, double dt, boolean lowRes, boolean jtranforms) {
-        propagateReaction(esDsAtNode, scratchAtNode, dt, lowRes, jtranforms, fossilSamplingRate);
+        propagateReaction(esDsAtNode, scratchAtNode, dt, lowRes, jtranforms, fossilSamplingRate, global);
     }
 
     // Pass the rate explicitly so Q propagation cannot mutate the data-likelihood model.
     private void propagateReaction(double[][] esDsAtNode, double[][] scratchAtNode, double dt,
-            boolean lowRes, boolean jtranforms, double samplingRate) {
-        if (jtranforms) {
-            // grab scratch, dt and nDimensions from QuaSSEDistribution state
-            // if (lowRes) SSEUtils.propagateEandDinTQuaSSEInPlace(esDsAtNode, scratchAtNode, birthRatesLo, deathRatesLo, samplingRate, dt, nUsefulXbinsLo, esDsAtNode.length - 1);
-            // else SSEUtils.propagateEandDinTQuaSSEInPlace(esDsAtNode, scratchAtNode, birthRatesHi, deathRatesHi, samplingRate, dt, nUsefulXbinsHi, esDsAtNode.length - 1);
-            if (lowRes)
-                SSEUtils.propagateEandDinTQuaSSEInPlace(esDsAtNode, scratchAtNode, birthRatesLo, deathRatesLo, samplingRate, dt, nUsefulXbinsLo, esDsAtNode.length - 1);
-            else
-                SSEUtils.propagateEandDinTQuaSSEInPlace(esDsAtNode, scratchAtNode, birthRatesHi, deathRatesHi, samplingRate, dt, nUsefulXbinsHi, esDsAtNode.length - 1);
-        } else {
-            if (lowRes)
-                SSEUtils.propagateEandDinTQuaSSEInPlaceSSTJavaFftService(esDsAtNode, scratchAtNode, birthRatesLo, deathRatesLo, samplingRate, dt, nUsefulXbinsLo, esDsAtNode.length - 1);
-            else
-                SSEUtils.propagateEandDinTQuaSSEInPlaceSSTJavaFftService(esDsAtNode, scratchAtNode, birthRatesHi, deathRatesHi, samplingRate, dt, nUsefulXbinsHi, esDsAtNode.length - 1);
-        }
+            boolean lowRes, boolean jtranforms, double samplingRate, Rates rates) {
+        double[] birth = lowRes ? rates.birthLo : rates.birthHi;
+        double[] death = lowRes ? rates.deathLo : rates.deathHi;
+        if (jtranforms)
+            SSEUtils.propagateEandDinTQuaSSEInPlace(esDsAtNode, scratchAtNode, birth, death,
+                    samplingRate, dt, birth.length, esDsAtNode.length - 1);
+        else
+            SSEUtils.propagateEandDinTQuaSSEInPlaceSSTJavaFftService(esDsAtNode, scratchAtNode, birth, death,
+                    samplingRate, dt, birth.length, esDsAtNode.length - 1);
     }
 
     // JTransforms version
@@ -1161,7 +1235,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
 
     @Override
     public double getLogPFromRelevantObjects(double[][] esDsAtRoot, double sumOfLogNormalizationFactors, double[] birthRates, double dXAtRightRes, boolean jtransforms) {
-        if (!conditionOnRoot || !conditionOnSampling)
+        if (!conditionOnRoot || !conditionOnSampling || (focalStem != null && focalStem.getParent().isRoot()))
             return conditionedLogP(esDsAtRoot, sumOfLogNormalizationFactors, birthRates,
                     dXAtRightRes, jtransforms);
         double[] esAtRoot = esDsAtRoot[0];
@@ -1228,7 +1302,18 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     // Root mode retains the starting birth-density factor; origin mode has no event at its start.
     private double conditionedLogP(double[][] rows, double scales, double[] birthRates,
             double dx, boolean jtransforms) {
-        double[] failure = conditionOnRhoSampling ? probabilityAtAge(startingAge, 0) : rows[0];
+        double[] failure = conditionOnRhoSampling ? probabilityAtAge(startingAge, 0, global) : rows[0];
+        double[] otherFailure = failure;
+        // Given the shared trait, daughter successes are independent in their respective regimes.
+        // The merged E is global. Q reuses a single workspace, so save global Q before evaluating focal Q.
+        if (conditionOnRoot && focalStem != null && focalStem.getParent().isRoot()) {
+            if (conditionOnRhoSampling) {
+                failure = failure.clone();
+                otherFailure = probabilityAtAge(startingAge, 0, focal);
+            } else if (conditionOnSampling) {
+                otherFailure = (got2LowRes ? esDsLo : esDsHi)[focalStem.getNr()][0];
+            }
+        }
         double numerator = 0, denominator = 0;
         for (int i = 0; i < priorProbsAtRoot.length; ++i) {
             int j = jtransforms ? i : 2 * i;
@@ -1236,7 +1321,9 @@ public class QuaSSEDistribution extends QuaSSEProcess {
             int probabilityIndex = conditionOnRhoSampling ? 2 * i : j;
             double success = conditionOnSampling || conditionOnRhoSampling ? 1 - failure[probabilityIndex] : 1;
             numerator += priorProbsAtRoot[i] * rows[1][j];
-            denominator += priorProbsAtRoot[i] * (conditionOnRoot ? birthRates[i] * success * success : success);
+            double daughterSuccess = success;
+            if (conditionOnRoot && otherFailure != failure) daughterSuccess = 1 - otherFailure[probabilityIndex];
+            denominator += priorProbsAtRoot[i] * (conditionOnRoot ? birthRates[i] * success * daughterSuccess : success);
         }
         numerator *= dx;
         if (startTraitDistributionInput.get() != null) {
@@ -1263,6 +1350,23 @@ public class QuaSSEDistribution extends QuaSSEProcess {
         return Math.log(numerator) - Math.log(denominator) + scales;
     }
 
+    // A zero curve only rules out events assigned to that regime: an ordinary birth, or
+    // an unobserved fossil continuation that must die because all living lineages are sampled.
+    private boolean hasImpossibleEvent(Rates rates) {
+        boolean noBirth = hasBifurcations && Arrays.stream(rates.birthLo).allMatch(x -> x == 0)
+                && Arrays.stream(rates.birthHi).allMatch(x -> x == 0);
+        boolean noDeath = hasTerminalFossils && presentSamplingProbability == 1
+                && Arrays.stream(rates.deathLo).allMatch(x -> x == 0) && Arrays.stream(rates.deathHi).allMatch(x -> x == 0);
+        if (!noBirth && !noDeath) return false;
+        if (focalStem == null) return true;
+        for (Node node : tree.getNodesAsArray()) {
+            if (ratesAt(node.getNr()) != rates) continue;
+            if (noBirth && !node.isLeaf() && !node.isFake()) return true;
+            if (noDeath && node.isLeaf() && node.getHeight() > 0 && !node.isDirectAncestor()) return true;
+        }
+        return false;
+    }
+
     @Override
     public synchronized double calculateLogP() {
 
@@ -1275,7 +1379,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
         } catch (IllegalArgumentException invalidTree) {
             return logP = Double.NEGATIVE_INFINITY;
         }
-        if (!refreshGrid()) return logP = Double.NEGATIVE_INFINITY;
+        if (!locateSubtree() || !refreshGrid()) return logP = Double.NEGATIVE_INFINITY;
         if ((hasFossils && fossilSamplingRate == 0) || presentSamplingProbability == 0)
             return logP = Double.NEGATIVE_INFINITY;
 
@@ -1284,11 +1388,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
 
         // Identifiable mathematical zeros precede any observation/product normalization.
         // An origin tree with only ancestral samples needs no birth; fake nodes are observations.
-        if ((hasBifurcations && Arrays.stream(birthRatesLo).allMatch(x -> x == 0)
-                && Arrays.stream(birthRatesHi).allMatch(x -> x == 0))
-                || (hasTerminalFossils && presentSamplingProbability == 1
-                && Arrays.stream(deathRatesLo).allMatch(x -> x == 0)
-                && Arrays.stream(deathRatesHi).allMatch(x -> x == 0)))
+        if (hasImpossibleEvent(global) || (focalStem != null && hasImpossibleEvent(focal)))
             return logP = Double.NEGATIVE_INFINITY;
 
         // refreshing tree and root
@@ -1304,10 +1404,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
                     || q2d.getClass() == NormalCenteredAtObservedLinkFn.class)) {
                 GaussianTipObservationModel normal = (GaussianTipObservationModel) q2d;
                 double sd = normal.sdNormalQuTrValueInput.get().getArrayValue();
-                if (model == null || !model.matches(sd)) {
-                    Arrays.fill(branches, null);
-                    model = new BranchModel(sd);
-                }
+                refreshBranchModels(sd);
                 if (traversal == null) initializeTraversal();
                 traversal.run(tree, (node, childChanged) -> prepareBranch(node, normal, childChanged));
                 prepareWrite(rootIdx);
@@ -1338,12 +1435,12 @@ public class QuaSSEDistribution extends QuaSSEProcess {
         double dxAtRightRes;
         if (got2LowRes) {
             esDsAtRootAtRightRes = esDsLo[rootIdx]; // low res
-            birthRatesAtRightRes = birthRatesLo;
+            birthRatesAtRightRes = global.birthLo;
             dxAtRightRes = dXbin;
         }
         else {
             esDsAtRootAtRightRes = esDsHi[rootIdx]; // high res
-            birthRatesAtRightRes = birthRatesHi;
+            birthRatesAtRightRes = global.birthHi;
             dxAtRightRes = dXbin / hiLoRatio;
         }
 
@@ -1372,6 +1469,18 @@ public class QuaSSEDistribution extends QuaSSEProcess {
         }
     }
 
+    // Invalidate keys in the regime whose numerical inputs changed. The traversal propagates
+    // misses to ancestors; the branch key itself detects a change of regime on a proposed tree.
+    private void refreshBranchModels(double sd) {
+        boolean backgroundChanged = model == null || !model.matches(sd, global);
+        boolean focalChanged = focalStem != null && (focalModel == null || !focalModel.matches(sd, focal));
+        if (!backgroundChanged && !focalChanged) return;
+        for (int i = 0; i < branches.length; i++)
+            if (branches[i] != null && (branches[i].focal() ? focalChanged : backgroundChanged)) branches[i] = null;
+        if (backgroundChanged) model = new BranchModel(sd, global);
+        if (focalChanged) focalModel = new BranchModel(sd, focal);
+    }
+
     // The caller protects accepted rows before dispatch. A hit leaves both rows and scale intact.
     private IntConsumer prepareBranch(Node node, GaussianTipObservationModel normal, boolean childChanged) {
         int i = node.getNr();
@@ -1394,7 +1503,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
         boolean tip = node.isLeaf();
         return new Branch(node.getParent().getNr(), tip ? -1 : node.getLeft().getNr(),
                 tip ? -1 : node.getRight().getNr(), node.getHeight(), node.getParent().getHeight(),
-                tip ? node.getID() : null, tip ? normal.observationFor(node.getID()) : null);
+                tip ? node.getID() : null, tip ? normal.observationFor(node.getID()) : null, ratesAt(node.getNr()) == focal);
     }
 
     // Start an ordinary branch from its tip density or its two completed child rows.
@@ -1417,10 +1526,6 @@ public class QuaSSEDistribution extends QuaSSEProcess {
         double[] previousX = xLo;
         if (!refreshGridGeometry()) return false;
         if (previousX != xLo) {
-            birthRatesLo = new double[nUsefulXbinsLo];
-            birthRatesHi = new double[nUsefulXbinsHi];
-            deathRatesLo = new double[nUsefulXbinsLo];
-            deathRatesHi = new double[nUsefulXbinsHi];
             priorProbsAtRoot = null;
         }
         return true;
@@ -1431,13 +1536,13 @@ public class QuaSSEDistribution extends QuaSSEProcess {
      * Getters and setters
      */
     public double[] getLambda(boolean lowRes) {
-        if (lowRes) return birthRatesLo;
-        else return birthRatesHi;
+        if (lowRes) return global.birthLo;
+        else return global.birthHi;
     }
 
     public double[] getMu(boolean lowRes) {
-        if (lowRes) return deathRatesLo;
-        else return deathRatesHi;
+        if (lowRes) return global.deathLo;
+        else return global.deathHi;
     }
 
     public double[] getfY(boolean lowRes) {

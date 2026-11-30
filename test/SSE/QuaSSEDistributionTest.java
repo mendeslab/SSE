@@ -18,6 +18,8 @@ import beast.base.inference.parameter.BooleanParameter;
 import beast.base.inference.parameter.IntegerParameter;
 import beast.base.inference.parameter.RealParameter;
 import beast.base.evolution.tree.Node;
+import beast.base.evolution.alignment.Taxon;
+import beast.base.evolution.alignment.TaxonSet;
 import beast.base.evolution.tree.Tree;
 import beast.base.evolution.tree.TreeParser;
 import org.junit.Assert;
@@ -2412,7 +2414,7 @@ public class QuaSSEDistributionTest {
 
     // Select each test sample's usual measurement. Sorting keeps indexed proposals reproducible.
     private static RealParameter fossilTraits(Tree tree) {
-        Map<String, Double> measurements = Map.of("A", -0.2, "B", 0.1, "F", 0.3, "S", 0.0);
+        Map<String, Double> measurements = Map.of("A", -0.2, "B", 0.1, "C", -.1, "D", .2, "E", .4, "F", 0.3, "S", 0.0);
         List<String> keys = tree.getExternalNodes().stream().map(Node::getID).sorted().toList();
         RealParameter traits = new RealParameter();
         traits.initByName("keys", String.join(" ", keys), "value", keys.stream().map(measurements::get).toList());
@@ -2790,7 +2792,12 @@ public class QuaSSEDistributionTest {
     // Closed-form Riccati flow and its derivative provide an independent constant-rate oracle.
     // The derivative propagates D; this avoids duplicating the production reaction implementation.
     private double[] scalarFlow(double age, double lambda, double psi) {
-        double mu = .1, e0 = .3, b = lambda + mu + psi;
+        return scalarFlow(age, lambda, .1, psi);
+    }
+
+    // Closed-form no-sample probability and log branch multiplier for either regime.
+    private double[] scalarFlow(double age, double lambda, double mu, double psi) {
+        double e0 = .3, b = lambda + mu + psi;
         if (lambda == 0) return new double[]{mu / b + (e0 - mu / b) * Math.exp(-b * age), -b * age};
         double k = Math.sqrt(b * b - 4 * lambda * mu);
         double r1 = (b - k) / (2 * lambda), r2 = (b + k) / (2 * lambda);
@@ -2801,16 +2808,141 @@ public class QuaSSEDistributionTest {
 
     // Compose observation factors and analytic branch multipliers in log space, without trait grids.
     private double scalarSubtree(Node node, double lambda, double psi) {
+        return scalarSubtree(node, lambda, psi, Set.of());
+    }
+
+    // Mark the reference branches explicitly from the drawn tree, independently of MRCA resolution.
+    private double scalarSubtree(Node node, double globalLambda, double psi, Set<Node> marked) {
+        double lambda = marked.contains(node) ? .65 : globalLambda;
+        double mu = marked.contains(node) ? .25 : .1;
         double value;
         if (node.isLeaf()) value = node.getHeight() == 0 ? Math.log(.7)
-                : Math.log(psi * scalarFlow(node.getHeight(), lambda, psi)[0]);
+                : Math.log(psi * scalarFlow(node.getHeight(), lambda, mu, psi)[0]);
         else if (node.isFake()) value = Math.log(psi)
-                + scalarSubtree(node.getNonDirectAncestorChild(), lambda, psi);
-        else value = Math.log(lambda) + scalarSubtree(node.getLeft(), lambda, psi)
-                + scalarSubtree(node.getRight(), lambda, psi);
-        if (!node.isRoot()) value += scalarFlow(node.getParent().getHeight(), lambda, psi)[1]
-                - scalarFlow(node.getHeight(), lambda, psi)[1];
+                + scalarSubtree(node.getNonDirectAncestorChild(), globalLambda, psi, marked);
+        else value = Math.log(lambda) + scalarSubtree(node.getLeft(), globalLambda, psi, marked)
+                + scalarSubtree(node.getRight(), globalLambda, psi, marked);
+        if (!node.isRoot()) value += scalarFlow(node.getParent().getHeight(), lambda, mu, psi)[1]
+                - scalarFlow(node.getHeight(), lambda, mu, psi)[1];
         return value;
+    }
+
+    private TaxonSet anchors(String... names) {
+        return new TaxonSet(Arrays.stream(names).map(Taxon::new).toList());
+    }
+
+    // The scalar reference catches a shift at the wrong end of the stem, a birth at a sampled
+    // ancestor, or use of the wrong daughter's E or Q. Single-regime trees cannot distinguish them.
+    @Test
+    public void testSubtreeEventsAndConditioning() {
+        String tree = "((((A:1,B:0.75):0.25,S:0):0.25,F:0.5):0.5,(C:1,D:0.75):1);";
+        ConstantLinkFn birth = new ConstantLinkFn(), death = new ConstantLinkFn();
+        birth.initByName("yV", "0.65");
+        death.initByName("yV", "0.25");
+        for (String anchor : List.of("B", "S", "F")) {
+            boolean rootShift = anchor.equals("F");
+            for (int condition = 0; condition < 4; ++condition) {
+                boolean origin = condition == 3;
+                List<Object> options = new ArrayList<>(List.of("subtreeTaxa", anchors("A", anchor),
+                        "subtreeLambda", birth, "subtreeMu", death, "conditionOnRoot", !origin,
+                        "conditionOnSampling", condition == 0 || origin, "conditionOnRhoSampling", condition == 1));
+                if (origin) options.addAll(List.of("origin", new RealParameter("2.5")));
+                QuaSSEDistribution d = fossilDistribution(tree, 1.25, false, 512, .01, .01, 5, 2, options.toArray());
+                Node root = d.treeInput.get().getRoot();
+                Node stem = rootShift ? root.getLeft() : root.getLeft().getLeft();
+                Set<Node> marked = Set.copyOf(stem.getAllChildNodesAndSelf());
+                double expected = scalarSubtree(root, .3, .08, marked);
+                if (origin) {
+                    expected += scalarFlow(2.5, .3, .08)[1] - scalarFlow(2, .3, .08)[1]
+                            - Math.log1p(-scalarFlow(2.5, .3, .08)[0]);
+                } else {
+                    expected -= Math.log(.3);
+                    if (condition != 2) {
+                        double psi = condition == 0 ? .08 : 0;
+                        expected -= Math.log1p(-scalarFlow(2, .3, psi)[0])
+                                + Math.log1p(-scalarFlow(2, rootShift ? .65 : .3, rootShift ? .25 : .1, psi)[0]);
+                    }
+                }
+                Assert.assertEquals(expected, evaluate(d), 1e-8);
+                Node parent = stem.getParent(), sister = parent.getRight();
+                parent.removeAllChildren(false);
+                parent.addChild(sister);
+                parent.addChild(stem);
+                Assert.assertEquals(expected, d.calculateLogP(), 1e-8);
+                d.close();
+            }
+        }
+    }
+
+    // Real BEAST rejection must restore branch rows after switch and topology proposals.
+    // Scalar trees use uncached pruning and cannot expose an inactive link invalidating a sister.
+    @Test
+    public void testSubtreeSwitchAndTopology() {
+        String initial = "(((A:1,B:1):1,(C:1,D:1):1):1,E:3);";
+        String exchanged = "(((A:1,C:1):1,(B:1,D:1):1):1,E:3);";
+        TaxonSet taxa = anchors("A", "B");
+        BooleanParameter on = new BooleanParameter("false");
+        RealParameter slope = new RealParameter("0");
+        LinearLinkFn death = new LinearLinkFn();
+        death.initByName("intercept", "0.1", "slope", slope, "lower_trait", -1.0, "upper_trait", 1.0);
+        CountedBranches d = configure(new CountedBranches());
+        fossilDistribution(d, initial, 1.05, true, 256, .02, .025, 5, 2,
+                "subtreeTaxa", taxa, "subtreeMu", death, "useSubtreeRates", on);
+        initBranchWorkers(d);
+        Tree tree = d.treeInput.get();
+        double baseline = d.calculateLogP();
+        double unsplit = fossilDistribution(initial, 1.05, true, 256, .02, .025, 5, 2).calculateLogP();
+        Assert.assertEquals("global", unsplit, baseline, 0);
+        on.setValue(true);
+        Assert.assertEquals("equal links", baseline, d.calculateLogP(), 1e-10);
+        on.setValue(false);
+        d.calculateLogP();
+        slope.setValue(.09);
+        d.integrated.clear();
+        Assert.assertEquals("inactive proposal", baseline, d.calculateLogP(), 0);
+        Assert.assertTrue(d.integrated.isEmpty());
+
+        State state = new State();
+        state.initByName("stateNode", tree, "stateNode", slope, "stateNode", on);
+        state.initialise();
+        state.setPosterior(d);
+        Assert.assertEquals(baseline, state.robustlyCalcPosterior(d), 0);
+        d.integrated.clear();
+        state.store(0);
+        on.setValue(true);
+        state.storeCalculationNodes();
+        state.checkCalculationNodesDirtiness();
+        double active = d.calculateLogP();
+        Assert.assertNotEquals(baseline, active, 1e-8);
+        Assert.assertFalse(d.integrated.contains(tree.getRoot().getRight().getNr()));
+        state.restore(); state.restoreCalculationNodes(); state.setEverythingDirty(false);
+        Assert.assertFalse(on.getValue());
+        d.integrated.clear();
+        Assert.assertEquals("switch rollback", baseline, d.calculateLogP(), 0);
+        Assert.assertTrue(d.integrated.isEmpty());
+
+        on.setValue(true);
+        Assert.assertEquals("reactivation", active, state.robustlyCalcPosterior(d), 1e-12);
+        Node top = tree.getRoot().getLeft(), left = top.getLeft(), right = top.getRight();
+        Node b = left.getRight(), c = right.getLeft();
+        state.store(1);
+        tree.startEditing(null);
+        left.removeChild(b); right.removeChild(c);
+        left.addChild(c); right.addChild(b);
+        state.storeCalculationNodes(); state.checkCalculationNodesDirtiness();
+        QuaSSEDistribution fresh = fossilDistribution(exchanged, 1.05, true, 256, .02, .025, 5, 2,
+                "subtreeTaxa", taxa, "subtreeMu", death);
+        Assert.assertEquals("exchange", fresh.calculateLogP(), d.calculateLogP(), 1e-10);
+        state.restore(); state.restoreCalculationNodes(); state.setEverythingDirty(false);
+        Assert.assertEquals("exchange rollback", active, d.calculateLogP(), 1e-12);
+
+        // The XML switch can be on before BEAST restores a valid checkpoint with it off.
+        on.setValue(true);
+        d.subtreeTaxaInput.setValue(anchors("A", "E"), d);
+        d.initAndValidate();
+        Assert.assertEquals("no stem", Double.NEGATIVE_INFINITY, d.calculateLogP(), 0);
+        on.setValue(false);
+        Assert.assertEquals("global spanning root", unsplit, d.calculateLogP(), 0);
     }
 
     // Constant observations isolate conditioning, stem factors and tc transfers. Existing fossil
@@ -3238,9 +3370,12 @@ public class QuaSSEDistributionTest {
     public void testMarginalizeTipMeasurement() {
         Normal start = new Normal();
         start.initByName("mean", "0", "sigma", "0.25");
+        ConstantLinkFn death = new ConstantLinkFn();
+        death.initByName("yV", "0.25");
         QuaSSEDistribution d = fossilDistribution("(A:0.4,(F:0.1,(S:0,B:0.1):0.1):0.2);",
                 0.15, true, 256, 0.02, 0.025, 5, 2, "conditionOnRoot", false,
-                "origin", new RealParameter("0.5"), "startTraitDistribution", start);
+                "origin", new RealParameter("0.5"), "startTraitDistribution", start,
+                "subtreeTaxa", anchors("B", "F"), "subtreeMu", death);
         RealParameter traits = ((GaussianTipObservationModel) d.q2dInput.get()).quTraitsInput.get();
         State state = new State();
         state.initByName("stateNode", traits);
