@@ -130,8 +130,9 @@ public class SSEUtils {
             double denominator = decayFactor + denominatorTerm;
             double nextE = (decayFactor * ithE + lowerRoot * denominatorTerm) / denominator;
             double dFactor = nDimensionsD > 0 ? (decayFactor / denominator) / denominator : 1;
+            // At high extinction rates the D multiplier can round to zero in this bin.
             if (!(denominator > 0) || !Double.isFinite(denominator) || !Double.isFinite(nextE)
-                    || !(dFactor > 0) || !Double.isFinite(dFactor))
+                    || dFactor < 0 || !Double.isFinite(dFactor))
                 throw new ArithmeticException("Invalid QuaSSE reaction at bin " + i + ": lambda=" + ithLambda
                         + ", mu=" + ithMu + ", psi=" + psi + ", dt=" + dt + ", old E=" + ithE);
             esDsAtNode[0][stride * i] = nextE;

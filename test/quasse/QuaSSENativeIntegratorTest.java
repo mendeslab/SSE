@@ -132,6 +132,23 @@ public class QuaSSENativeIntegratorTest {
         }
     }
 
+    // In a pure-extinction bin even the half-step multiplier exp(-1000) rounds to zero.
+    // Identity transport isolates that bin from its zero-rate neighbor in the native segment.
+    @Test
+    public void allowsExtinctionMultiplierToUnderflow() {
+        int size = 4;
+        double[] birth = {0, 0, 0}, death = {2000, 0, 0};
+        double[] spectrum = {1, 0, 1, 0, 1, 0, 1, 0};
+        double[][] rows = {{.5, 0, .5, 0, .5, 0, 0, 0}, {1, 0, 1, 0, 1, 0, 0, 0}};
+        try (QuaSSENativeIntegrator owner = new QuaSSENativeIntegrator(size, 2)) {
+            owner.integrateSegment(rows, birth, death, spectrum, 0, 1, 1, 0, 0);
+        }
+        assertEquals(1, rows[0][0], 1e-12);
+        assertEquals(0, rows[1][0], 0);
+        assertEquals(.5, rows[0][2], 1e-12);
+        assertEquals(1, rows[1][2], 1e-12);
+    }
+
     // A late numerical failure can leave partially updated native rows. Check isolation and reuse
     // at the segment boundary, where full-tree likelihood tests cannot observe the failed input.
     @Test

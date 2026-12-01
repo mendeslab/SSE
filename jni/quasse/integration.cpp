@@ -108,8 +108,9 @@ public:
             const double denominator = decayFactor[i] + denominatorTerm;
             const double nextE = (decayFactor[i] * e + lowerRoot[i] * denominatorTerm) / denominator;
             const double dFactor = dimensions > 1 ? (decayFactor[i] / denominator) / denominator : 1;
+            // At high extinction rates the D multiplier can round to zero in this bin.
             anyInvalid |= !(denominator > 0) | !std::isfinite(denominator) | !std::isfinite(nextE)
-                        | !(dFactor > 0) | !std::isfinite(dFactor);
+                        | (dFactor < 0) | !std::isfinite(dFactor);
             real->current.get()[i] = nextE;
             if (dimensions > 1) dFactors[i] = dFactor;
         }
@@ -120,7 +121,7 @@ public:
         }
         for (int d = 1; d < dimensions; ++d) {
             auto* values = real->current.get() + std::size_t(d) * fft.size;
-            // Valid factors are finite and positive. Clipping D first preserves NaN and signed zero.
+            // Clipping D first preserves NaN and signed zero.
             for (int i = 0; i < useful; ++i)
                 values[i] = std::max(values[i], 0.0) * dFactors[i];
         }
