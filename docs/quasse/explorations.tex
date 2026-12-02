@@ -83,4 +83,101 @@ an apparent preference among solvers can depend on search coverage. The retained
 consider spatial and temporal costs together. No production replacement has been selected here.
 As this question settles, its established mathematical treatment belongs in the theory document;
 this exploration can retain a concise account of the choice and meaningful alternatives.
+
+\section{Two Brownian characters with diversification along one linear combination}
+\label{sec:two-characters}
+
+Suppose that plant height $X$ and a second character $Y$ influence speciation through
+a weighted sum $Z=aX+cY$. How much does a second character add to the cost of QuaSSE?
+If both characters are measured, one ordinary QuaSSE calculation accounts for the tree
+and the tip values of $Z$. A Brownian calculation on that tree accounts for the remaining
+trait information. If only height is measured, the same two calculations can be used, but
+the unknown tip values of $Z$ must be integrated out.
+
+Let $U=(X,Y)^\top$ evolve by Brownian motion with constant drift $v$ and positive definite
+covariance rate $\Sigma$. Daughters inherit the parental characters at a split and evolve
+independently thereafter. Suppose the speciation rate $\lambda(z)$, extinction rate
+$\mu(z)$, and present-day sampling probability $\rho(z)$ all depend on the characters
+through the same $Z$. Each can have its own nonlinear dependence on $z$. Centering the
+characters simply replaces $Z$ by $Z-(ab+cd)$ in a link based on $a(X-b)+c(Y-d)$.
+
+Write $u=(a,c)^\top\ne0$. Over a forward time interval of length $s$, the increment in
+$Z=u^\top U$ is Gaussian with mean $(u^\top v)s$ and variance $q_Z s$, where
+$q_Z=u^\top\Sigma u$. Thus $Z$ itself follows Brownian motion. A lineage's probability
+$E(z,t)$ of leaving no sampled descendants depends only on its current $z$ and its age $t$.
+
+\subsection{Both characters observed}
+
+The part of height that varies independently of $Z$ provides a convenient second
+coordinate. Assume $c\ne0$ (exchange the character labels here if needed) and write
+\[
+ W=X-\beta Z,\qquad
+ \beta=\frac{\operatorname{Cov}(\Delta X,\Delta Z)}
+             {\operatorname{Var}(\Delta Z)} .
+\]
+The ratio is the same for increments over any branch length. This choice makes
+$\operatorname{Cov}(\Delta W,\Delta Z)=0$, so the two Gaussian increments are independent.
+Together $Z$ and $W$ retain both measurements: recover $X=W+\beta Z$ and then
+$Y=(Z-aX)/c$.
+
+Consider a dated tree $T$ with exact trait measurements at $n$ living tips. Fix
+$(z_0,w_0)$ at the origin of the tree. The $Z$ process determines the rates of branching,
+death, and sampling. Given the sampled tree, $W$ therefore evolves along its branches by
+ordinary Brownian motion. This remains true through an unobserved split with only one
+sampled daughter: she inherits $W$, and whether her sister leaves a sample depends only
+on the $Z$ process. At an observed split the two daughters start at the same $w$ and
+accumulate independent Brownian increments. Hence the joint density factors as
+\begin{equation}\label{eq:index-factorization}
+ p(T,\mathbf z,\mathbf w\mid z_0,w_0)
+ = F_T(\mathbf z\mid z_0)\,G_T(\mathbf w\mid w_0).
+\end{equation}
+Here $F_T$ is the ordinary one-character QuaSSE joint density for the tree and its tip
+values of $Z$, before conditioning on sampling success. It includes a factor $\lambda(z)$
+at each observed split. $G_T$ is the Gaussian density for the tip values of $W$ on that
+same tree, including the stem from the origin. Gaussian pruning evaluates this factor
+without a second trait grid.
+
+When comparing weights $(a,c)$, evaluate the density of the original measurements
+$(\mathbf x,\mathbf y)$. The map $(x,y)\mapsto(z,w)$ has determinant $-c$, so multiply
+\eqref{eq:index-factorization} by $|c|^n$. If the links are freely estimated, fix the scale
+and orientation of $u$, since a change in either can be absorbed into the links.
+
+\subsection{Only the first character observed}
+
+If $c=0$, observing $X$ gives $Z=aX$ directly. Otherwise each proposed vector of tip
+values $\mathbf z$ implies residuals $\mathbf w=\mathbf x-\beta\mathbf z$. At fixed
+$\mathbf z$ this is a translation with unit Jacobian. Integrating
+\eqref{eq:index-factorization} over the possible tip values gives
+\begin{equation}\label{eq:hidden-index}
+ p(T,\mathbf x\mid z_0,w_0)
+ =\int_{\mathbb R^n} F_T(\mathbf z\mid z_0)\,
+   G_T(\mathbf x-\beta\mathbf z\mid w_0)\,d\mathbf z .
+\end{equation}
+The Gaussian factor scores the residuals jointly. Two tips share the increments of $W$
+from the origin to their common ancestor, so independent error terms at the tips would
+give a different likelihood.
+
+This formulation also clarifies what can be inferred about the hidden character. For any
+$a'$ and $c'\ne0$, the character $Y'=(Z-a'X)/c'$ is Brownian and gives the same index
+$Z=a'X+c'Y'$. The observed tree and heights alone cannot distinguish those descriptions
+of $Y$. One can instead specify the model directly in terms of the latent $Z$ and
+the observed height $X=\beta Z+W$.
+
+Both likelihoods above are conditional on the starting characters. For uncertain
+starting values, integrate the joint density against their joint starting distribution.
+Sampling success depends only on $Z$, so its probability uses just the marginal starting
+distribution of $Z$, with the origin or bifurcating-root weights described in the
+\href{theory.pdf}{theory document}.
+
+\subsection{Computational question}
+
+Equation~\eqref{eq:hidden-index} avoids a two-dimensional PDE at the cost of one latent
+value per tip. For example, an MCMC update of the tip values could evaluate its proposed
+$\mathbf z$ by scalar QuaSSE and Gaussian pruning, reusing $E$ while the model parameters
+stay fixed. Whether this saves time depends in part on how well the tip values mix.
+A first numerical check for observed characters would set $Z=X$ and take independent
+$X$ and $Y$, for which the two factors are ordinary QuaSSE for $X$ and Brownian pruning
+for $Y$. For a small tree with a hidden $Y$, direct quadrature of
+\eqref{eq:hidden-index} could be compared with two-dimensional pruning that fixes $X$
+and integrates over $Y$ at each tip.
 \end{document}
