@@ -2191,8 +2191,14 @@ public class QuaSSEDistributionTest {
                 }
                 selected.integrateLength(0, actual, selected.getScratchAtNode(0, low),
                         length, false, .005, low, false, false, null);
-                for (int d = 0; d < expected.length; ++d)
+                for (int d = 0; d < expected.length; ++d) {
                     Assert.assertArrayEquals(expected[d], actual[d], 1e-10);
+                    // Imaginary FFT roundoff would survive the real-only reaction and contaminate
+                    // the next convolution when the physical likelihood becomes very small.
+                    if (length >= .005)
+                        for (int i = 1; i < actual[d].length; i += 2)
+                            Assert.assertEquals(0.0, actual[d][i], 0.0);
+                }
             }
         }
     }

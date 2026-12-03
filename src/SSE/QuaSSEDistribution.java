@@ -1163,6 +1163,10 @@ public class QuaSSEDistribution extends QuaSSEProcess {
         }
         propagateReaction(rows, scratch, dt / 2, lowRes, false, samplingRate, rates);
         propagateXInPlace(rows, transformed, scratch, lowRes);
+        // E and D are real. An imaginary FFT residual escapes the reaction's attenuation
+        // and can leak back into a much smaller real likelihood at the next transform.
+        for (double[] row : rows)
+            for (int i = 1; i < row.length; i += 2) row[i] = 0;
         propagateReaction(rows, scratch, dt / 2, lowRes, false, samplingRate, rates);
     }
 
