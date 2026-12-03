@@ -954,13 +954,15 @@ public class QuaSSEDistribution extends QuaSSEProcess {
             return integrateNativeSegment(rows, owner, dt, (int) intervals, lowRes, samplingRate, spectrum, rates, scaleD);
         } else {
             // Compatibility: preserve the existing int-loop limitation outside JNI's step-count range.
-            double maxExtinctionRateSum = scaleD && samplingRate == 0
-                    ? SSEUtils.maxExtinctionRateSum(lowRes ? rates.birthLo : rates.birthHi,
-                            lowRes ? rates.deathLo : rates.deathHi) : 0;
+            double[] birth = lowRes ? rates.birthLo : rates.birthHi;
+            double[] death = lowRes ? rates.deathLo : rates.deathHi;
+            double maxRateSum = SSEUtils.maxRateSum(birth, death, samplingRate, birth.length, false);
+            double maxGrowingSum = maxRateSum * (dt / 2) > SSEUtils.REACTION_HEADROOM
+                    ? SSEUtils.maxRateSum(birth, death, samplingRate, birth.length, true) : 0;
             double logScale = 0;
             for (int i = 0; i < intervals; ++i)
                 logScale += integrateStep(rows, scratch, transformed, dt, lowRes, owner, samplingRate,
-                        spectrum, rates, scaleD, maxExtinctionRateSum);
+                        spectrum, rates, scaleD, maxRateSum, maxGrowingSum);
             return logScale;
         }
     }
@@ -1158,40 +1160,44 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     protected void doIntegrateInPlace(int nodeIdx, double dt, boolean lowRes) {
         integrateStep((lowRes ? esDsLo : esDsHi)[nodeIdx], (lowRes ? scratchLo : scratchHi)[nodeIdx],
                 (lowRes ? fftBufferEsDsLo : fftBufferEsDsHi)[nodeIdx], dt, lowRes, lowRes ? nativeLo : nativeHi,
-                fossilSamplingRate, lowRes ? fftFYLo : fftFYHi, ratesAt(nodeIdx), false, 0);
+                fossilSamplingRate, lowRes ? fftFYLo : fftFYHi, ratesAt(nodeIdx), false, 0, 0);
     }
 
     // Strang splitting: reaction half-steps surround transport with the prepared full-dt kernel.
     private double integrateStep(double[][] rows, double[][] scratch, double[][] transformed,
             double dt, boolean lowRes, QuaSSENativeIntegrator owner, double samplingRate, double[] spectrum,
-            Rates rates, boolean scaleD, double maxExtinctionRateSum) {
+            Rates rates, boolean scaleD, double maxRateSum, double maxGrowingSum) {
         if (owner != null) {
             return integrateNativeSegment(rows, owner, dt, 1, lowRes, samplingRate, spectrum, rates, scaleD);
         }
         double logScale = propagateReaction(rows, scratch, dt / 2, lowRes, false, samplingRate, rates,
-                scaleD, maxExtinctionRateSum);
+                scaleD, maxRateSum, maxGrowingSum);
         propagateXInPlace(rows, transformed, scratch, lowRes);
         // E and D are real. An imaginary FFT residual escapes the reaction's attenuation
         // and can leak back into a much smaller real likelihood at the next transform.
         for (double[] row : rows)
             for (int i = 1; i < row.length; i += 2) row[i] = 0;
         return logScale + propagateReaction(rows, scratch, dt / 2, lowRes, false, samplingRate, rates,
-                scaleD, maxExtinctionRateSum);
+                scaleD, maxRateSum, maxGrowingSum);
     }
 
     @Override
     public void propagateTInPlace(double[][] esDsAtNode, double[][] scratchAtNode, double dt, boolean lowRes, boolean jtranforms) {
-        propagateReaction(esDsAtNode, scratchAtNode, dt, lowRes, jtranforms, fossilSamplingRate, global, false, 0);
+        double[] birth = lowRes ? global.birthLo : global.birthHi;
+        double[] death = lowRes ? global.deathLo : global.deathHi;
+        double growing = esDsAtNode.length == 1
+                ? SSEUtils.maxRateSum(birth, death, fossilSamplingRate, birth.length, true) : 0;
+        propagateReaction(esDsAtNode, scratchAtNode, dt, lowRes, jtranforms, fossilSamplingRate, global, false, 0, growing);
     }
 
     // Pass the rate explicitly so Q propagation cannot mutate the data-likelihood model.
     private double propagateReaction(double[][] esDsAtNode, double[][] scratchAtNode, double dt,
             boolean lowRes, boolean jtranforms, double samplingRate, Rates rates, boolean scaleD,
-            double maxExtinctionRateSum) {
+            double maxRateSum, double maxGrowingSum) {
         double[] birth = lowRes ? rates.birthLo : rates.birthHi;
         double[] death = lowRes ? rates.deathLo : rates.deathHi;
         return SSEUtils.propagateReaction(esDsAtNode, scratchAtNode, birth, death, samplingRate, dt,
-                birth.length, esDsAtNode.length - 1, jtranforms ? 1 : 2, scaleD, maxExtinctionRateSum);
+                birth.length, esDsAtNode.length - 1, jtranforms ? 1 : 2, scaleD, maxRateSum, maxGrowingSum);
     }
 
     // JTransforms version

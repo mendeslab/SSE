@@ -4,12 +4,25 @@
 #include <algorithm>
 #include <cmath>
 #include <numbers>
+#include <numeric>
 #include <vector>
 #include <sstream>
 
 using namespace quasse_native;
 
 namespace {
+
+// Keep headroom in both directions before reaction and transport. Outside [2^-256,2^256]
+// a binary shift puts the peak in [1,2); the returned scale restores the original D.
+double rescaleDIfNeeded(double* row, int useful) {
+    const double peak = std::reduce(row, row + useful, 0.0, [](double a, double b) { return std::max(a, b); });
+    if (peak >= 0x1p-256 && peak <= 0x1p256) return 0;
+    if (!(peak > 0) || !std::isfinite(peak)) throw std::runtime_error("Invalid QuaSSE D scale.");
+    const int exponent = std::ilogb(peak);
+    for (int i = 0; i < useful; ++i) row[i] = std::scalbn(row[i], -exponent);
+    return exponent * std::numbers::ln2;
+}
+
 
 // Independent real rows share a kernel. FFTW stores only the nonredundant spectrum of each row.
 class BatchedRealFFT {
@@ -79,27 +92,72 @@ public:
         birth(size), death(size), dFactors(size), lowerRoot(size), rootOffsetRate(size),
         decayFullStep(size), decayIntegralFullStep(size), decayHalfStep(size), decayIntegralHalfStep(size) {}
 
-    // For psi=0 and mu>lambda, k=mu-lambda, w=exp(-k*h), q=(1-w)/k, B=1+lambda*(1-E)*q, J=w/B².
-    // Factor exp(-minK*h) out of occupied D bins before forming J. Subtracting the largest
-    // remaining log product preserves row shape even when every unscaled J rounds to zero.
-    double propagateExtinction(int useful, const std::vector<double>& decayFactor,
-                               const std::vector<double>& decayIntegral, double h, double minK) {
-        double* e = real->current.get();
-        double* d = e + fft.size;
+    // Evaluate B=w+Aq and its two weights in log space before either term can underflow.
+    // For an occupied bin store log(D*J) as rate*h + residual in the existing two rows.
+    double propagateLogReaction(int useful, const std::vector<double>& decayIntegral,
+                                double psi, double h, bool scaleD) {
+        auto* e = real->current.get();
+        auto* d = scaleD ? e + fft.size : nullptr;
+        auto& logRates = dFactors;
+        double maxRate = -INFINITY;
+        for (int i = 0; i < useful; ++i) {
+            const double birthRate = birth[i], mu = death[i], oldE = e[i];
+            const double v = birthRate - mu - psi;
+            const double kappa = std::hypot(v, 2 * std::sqrt(birthRate) * std::sqrt(psi));
+            double rate = kappa, correction = 0;
+            if (psi == 0 && oldE == 1) {
+                // E=1 is an equilibrium only for zero fossil sampling. J=exp((birthRate-mu)*h).
+                rate = v;
+            } else {
+                const double root = lowerRoot[i], eta = rootOffsetRate[i], q = decayIntegral[i];
+                const double a = eta + birthRate * (1 - oldE);
+                double logA = std::log(std::abs(a));
+                // Rationalized eta = 2*birthRate*psi/(kappa+v) can itself be subnormal.
+                if (oldE == 1 && v > 0 && psi > 0)
+                    logA = std::numbers::ln2 + std::log(birthRate) + std::log(psi) - std::log(kappa + v);
+                const double logTerm = logA + std::log(q), logW = -kappa * h;
+                double ratio, denominator;
+                if (logTerm <= logW) {
+                    // B=w*(1+Aq/w). For negative Aq from E roundoff, retain B>0.
+                    ratio = std::copysign(std::exp(logTerm - logW), a);
+                    denominator = a < 0 ? -std::expm1(logTerm - logW) : 1 + ratio;
+                    correction = -2 * (a < 0 ? std::log(denominator) : std::log1p(ratio));
+                    e[i] = a < 0 ? root + (oldE - root) / denominator : (oldE + root * ratio) / denominator;
+                } else {
+                    // B=Aq*(1+w/Aq). This form never divides by an underflowed w.
+                    if (a < 0) throw std::runtime_error("Invalid QuaSSE log reaction.");
+                    ratio = std::exp(logW - logTerm);
+                    denominator = 1 + ratio;
+                    rate = -kappa;
+                    correction = -2 * (logTerm + std::log1p(ratio));
+                    e[i] = (oldE * ratio + root) / denominator;
+                }
+                if (!(denominator > 0) || !std::isfinite(e[i])) throw std::runtime_error("Invalid QuaSSE log reaction.");
+            }
+            if (d != nullptr) {
+                if (!std::isfinite(d[i]) || !std::isfinite(correction))
+                    throw std::runtime_error("Invalid QuaSSE log reaction.");
+                logRates[i] = rate;
+                if (d[i] > 0) {
+                    maxRate = std::max(maxRate, rate);
+                    d[i] = std::log(d[i]) + correction;
+                } else {
+                    d[i] = -INFINITY;
+                }
+            }
+        }
+        if (d == nullptr) return 0;
+        if (!std::isfinite(maxRate)) throw std::runtime_error("Invalid D scale in QuaSSE log reaction.");
+        // D_i = exp(rate_i*h + residual_i). Remove a common rate before multiplying
+        // by h, then shift by the largest remaining log value to retain the row shape.
         double peak = -INFINITY;
         for (int i = 0; i < useful; ++i) {
-            const double k = death[i] - birth[i], q = decayIntegral[i], w = decayFactor[i];
-            const double u = birth[i] * (1 - e[i]) * q;
-            // Enew is a weighted mean of old E and 1. Use its complement only when w is
-            // small; the positive numerator retains small Enew near the start of a reaction.
-            e[i] = w < 0.5 ? 1 - (1 - e[i]) * w / (1 + u) : (w * e[i] + k * q + u) / (1 + u);
-            if (!std::isfinite(e[i]) || !(u > -1) || !std::isfinite(u) || !std::isfinite(d[i]))
-                throw std::runtime_error("Invalid QuaSSE extinction reaction.");
-            d[i] = d[i] > 0 ? std::log(d[i]) - (k - minK) * h - 2 * std::log1p(u) : -INFINITY;
+            if (d[i] == -INFINITY) continue;
+            d[i] += (logRates[i] - maxRate) * h;
             peak = std::max(peak, d[i]);
         }
-        const double scale = peak - minK * h;
-        if (!std::isfinite(scale)) throw std::runtime_error("Invalid D scale in QuaSSE extinction reaction.");
+        const double scale = maxRate * h + peak;
+        if (!std::isfinite(scale)) throw std::runtime_error("Invalid D scale in QuaSSE log reaction.");
         for (int i = 0; i < useful; ++i) d[i] = std::exp(d[i] - peak);
         return scale;
     }
@@ -125,22 +183,23 @@ public:
     // E-only execution needs no D factor. Only the branch likelihood requests D rescaling.
     double propagateT(int useful, const std::vector<double>& decayFactor,
                     const std::vector<double>& decayIntegral,
-                    double psi, double duration, bool scaleD, double maxExtinctionRateSum) {
+                    double psi, double duration, bool scaleD, double maxRateSum, double maxGrowingSum) {
+        double* dRow = real->current.get() + fft.size;
+        const double scale = scaleD ? rescaleDIfNeeded(dRow, useful) : 0;
         constexpr double headroom = 256 * std::numbers::ln2;
-        if (maxExtinctionRateSum * duration > headroom) {
-            const auto* d = real->current.get() + fft.size;
-            double minK = INFINITY;
-            // Dnew >= Dold * exp(-(lambda+mu)*h). One bin satisfying both bounds
-            // therefore keeps the peak above 2^-512 in the ordinary reaction.
-            for (int i = 0; i < useful; ++i) {
-                if (d[i] >= 0x1p-256 && (birth[i] + death[i]) * duration <= headroom) {
-                    minK = 0;
+        bool useLog = maxGrowingSum * duration > headroom;
+        if (!useLog && scaleD && maxRateSum * duration > headroom) {
+            // One occupied bin above both bounds ensures Dnew >= Dold*exp(-(lambda+mu+psi)*h)
+            // stays above 2^-512. Severe growth elsewhere needs stable weights even for E alone.
+            useLog = true;
+            for (int i = 0; i < useful; ++i)
+                if (dRow[i] >= 0x1p-256 && (birth[i] + death[i] + psi) * duration <= headroom) {
+                    useLog = false;
                     break;
                 }
-                if (d[i] > 0) minK = std::min(minK, death[i] - birth[i]);
-            }
-            if (minK > 0) return propagateExtinction(useful, decayFactor, decayIntegral, duration, minK);
         }
+        if (useLog && (scaleD || dimensions == 1))
+            return scale + propagateLogReaction(useful, decayIntegral, psi, duration, scaleD);
         // Reduce the validity checks across bins so the reaction can run in SIMD lanes.
         bool anyInvalid = false;
         for (int i = 0; i < useful; ++i) {
@@ -160,24 +219,12 @@ public:
             message << "Invalid QuaSSE reaction: psi=" << psi << ", dt=" << duration;
             throw std::runtime_error(message.str());
         }
-        bool aboveThreshold = false;
         for (int d = 1; d < dimensions; ++d) {
             auto* values = real->current.get() + std::size_t(d) * fft.size;
             // Clipping D first preserves NaN and signed zero.
-            for (int i = 0; i < useful; ++i) {
-                values[i] = std::max(values[i], 0.0) * dFactors[i];
-                if (scaleD) aboveThreshold |= values[i] >= 0x1p-256;
-            }
+            for (int i = 0; i < useful; ++i) values[i] = std::max(values[i], 0.0) * dFactors[i];
         }
-        if (!scaleD || aboveThreshold) return 0;
-        // A common power-of-two shift preserves the shape of D. The original row equals the
-        // shifted row times exp(exponent * ln(2)), including for a positive subnormal peak.
-        auto* row = real->current.get() + fft.size;
-        const double peak = *std::max_element(row, row + useful);
-        if (!(peak > 0)) throw std::runtime_error("Invalid D normalization after QuaSSE reaction.");
-        const int exponent = std::ilogb(peak);
-        for (int i = 0; i < useful; ++i) row[i] = std::scalbn(row[i], -exponent);
-        return exponent * std::log(2.0);
+        return scaleD ? scale + rescaleDIfNeeded(dRow, useful) : 0;
     }
 
     // Adjacent Strang half-Ts compose to T(dt) for fixed rates: T/2, X, T, ..., X, T/2.
@@ -198,11 +245,11 @@ public:
         // Full-step coefficients follow w(2h) = w(h)² and q(2h) = q(h)(1 + w(h)).
         // Refresh every segment, even when only dt or ψ changes. Ordinary timesteps then
         // need no exponentials or square roots. These arrays cache storage, not model state.
-        bool extinctionDominates = scaleD && psi == 0;
-        double maxRateSum = 0;
+        double maxRateSum = 0, maxGrowingSum = 0;
         for (int i = 0; i < useful; ++i) {
-            extinctionDominates &= death[i] > birth[i];
-            maxRateSum = std::max(maxRateSum, birth[i] + death[i]);
+            const double sum = birth[i] + death[i] + psi;
+            maxRateSum = std::max(maxRateSum, sum);
+            if (birth[i] > death[i] + psi) maxGrowingSum = std::max(maxGrowingSum, sum);
             const double netRateMinusSampling = birth[i] - death[i] - psi;
             const double kappa = std::hypot(netRateMinusSampling, 2 * std::sqrt(birth[i]) * std::sqrt(psi));
             const double upperRootRate = (birth[i] + death[i] + psi + kappa) / 2;
@@ -215,15 +262,14 @@ public:
             decayFullStep[i] = decayHalfStep[i] * decayHalfStep[i];
             decayIntegralFullStep[i] = decayIntegralHalfStep[i] * (1 + decayHalfStep[i]);
         }
-        const double extinctionRateSum = extinctionDominates ? maxRateSum : 0;
         double logScale = propagateT(useful, decayHalfStep, decayIntegralHalfStep, psi, dt / 2,
-                                     scaleD, extinctionRateSum);
+                                     scaleD, maxRateSum, maxGrowingSum);
         for (int step = 0; step < steps; ++step) {
             real->propagate(kernel, left, right);
             const bool last = step == steps - 1;
             logScale += propagateT(useful, last ? decayHalfStep : decayFullStep,
                                    last ? decayIntegralHalfStep : decayIntegralFullStep, psi,
-                                   last ? dt / 2 : dt, scaleD, extinctionRateSum);
+                                   last ? dt / 2 : dt, scaleD, maxRateSum, maxGrowingSum);
         }
         for (std::size_t i = 0; i < bins; ++i) {
             original[2 * i] = real->current.get()[i];

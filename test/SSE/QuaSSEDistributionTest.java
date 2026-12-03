@@ -2226,11 +2226,11 @@ public class QuaSSEDistributionTest {
         }
     }
 
-    // Unequal rates and non-equilibrium E exercise the denominator that pure extinction misses.
-    // Identity transport isolates the same analytic flow across Java half-steps and native fused steps.
+    // Compare reconstructed scales and bin ratios to analytic flows across mixed grids, fossil
+    // rates, and large attenuation or growth. Identity transport isolates the reaction arithmetic.
     @Test
-    public void testExtinctionReactionWithUnequalRates() {
-        double[] birth = {0, 400, 500}, death = {.25, 1450, 1550.5};
+    public void testScaledReaction() {
+        double[] birth = {.25, 400, 500}, death = {0, 1450, 1550.5};
         for (double edge : new double[]{0, 1}) {
             double[][] rows = {{.1, 0, .25, 0, .75, 0, 0, 0, 0, 0}, {edge, 0, 2, 0, .5, 0, 0, 0, 0, 0}};
             double scale = 0;
@@ -2241,11 +2241,12 @@ public class QuaSSEDistributionTest {
                 }
             } else {
                 double[][] scratch = new double[2][10];
-                double maxRateSum = SSEUtils.maxExtinctionRateSum(birth, death);
+                double maxRateSum = SSEUtils.maxRateSum(birth, death, 0, birth.length, false);
                 for (int i = 0; i < 4; ++i)
-                    scale += SSEUtils.propagateReaction(rows, scratch, birth, death, 0, .25, 3, 1, 2, true, maxRateSum);
+                    scale += SSEUtils.propagateReaction(rows, scratch, birth, death, 0, .25, 3, 1, 2, true, maxRateSum, 0);
             }
-            Assert.assertArrayEquals(new double[]{.2990792952357356, 0, 1, 0, 1, 0, 0, 0, 0, 0}, rows[0], 1e-13);
+            double w = Math.exp(-.25), denominator = .9 + .1 * w;
+            Assert.assertArrayEquals(new double[]{.1 * w / denominator, 0, 1, 0, 1, 0, 0, 0, 0, 0}, rows[0], 1e-13);
             if (edge == 0) {
                 // 80-digit scalar solution over the full interval, including each initial D.
                 Assert.assertEquals(-1049.809481676002, scale + Math.log(rows[1][2]), 1e-10);
@@ -2253,8 +2254,96 @@ public class QuaSSEDistributionTest {
                 Assert.assertEquals(0, rows[1][0], 0);
             } else {
                 Assert.assertEquals(0, scale, 0);
-                Assert.assertEquals(Math.exp(-.25), rows[1][0], 1e-14);
+                Assert.assertEquals(w / (denominator * denominator), rows[1][0], 1e-14);
             }
+        }
+        checkReactionHeadroomAndMixedGrid();
+        checkReactionWithChangingSamplingRate();
+        checkSevereGrowthWithSampling();
+    }
+
+    // A seven-bin identity kernel with three protected real bins isolates the reaction and
+    // both half-steps from FFT roundoff. Reuse the native owner when changing sampling rates.
+    private static double identitySegment(QuaSSENativeIntegrator owner, double[][] rows, double[] birth,
+            double[] death, double psi, double dt) {
+        if (owner != null) {
+            double[] identity = new double[14];
+            for (int i = 0; i < identity.length; i += 2) identity[i] = 1;
+            return owner.integrateSegment(rows, birth, death, identity, psi, dt, 1, 1, 2, true);
+        }
+        double[][] scratch = new double[2][14];
+        double bound = SSEUtils.maxRateSum(birth, death, psi, 3, false);
+        double growing = SSEUtils.maxRateSum(birth, death, psi, 3, true);
+        double scale = SSEUtils.propagateReaction(rows, scratch, birth, death, psi, dt / 2, 3, 1, 2, true, bound, growing);
+        return scale + SSEUtils.propagateReaction(rows, scratch, birth, death, psi, dt / 2, 3, 1, 2, true, bound, growing);
+    }
+
+    // Test absolute branch scales when the input is already tiny or large and when the
+    // only representable multiplier belongs to a bin whose unscaled product would vanish.
+    private static void checkReactionHeadroomAndMixedGrid() {
+        try (QuaSSENativeIntegrator owner = "native".equals(System.getProperty("test.quasse.integration"))
+                ? new QuaSSENativeIntegrator(7, 2) : null) {
+            double ln2 = Math.log(2), rate = 100 * ln2;
+            double[] zero = new double[3], growth = {rate, rate, rate};
+            double[][] rows = new double[2][14];
+            rows[1][0] = 0x1p-1000;
+            double scale = identitySegment(owner, rows, zero, zero, rate, 2);
+            Assert.assertEquals(-1200 * ln2, scale + Math.log(rows[1][0]), 1e-11);
+            rows[0][0] = 1;
+            rows[1][0] = 0x1p1000;
+            scale = identitySegment(owner, rows, growth, zero, 0, 2);
+            Assert.assertEquals(1200 * ln2, scale + Math.log(rows[1][0]), 1e-11);
+            rows = new double[2][14];
+            rows[1][2] = 1;
+            rows[1][4] = 0x1p-700;
+            scale = identitySegment(owner, rows, new double[]{.25, 0, 0}, new double[]{0, 1200, 650}, 0, 2);
+            Assert.assertEquals(0, rows[1][0], 0);
+            Assert.assertEquals(-2400, scale + Math.log(rows[1][2]), 1e-10);
+            Assert.assertEquals(-1300 - 700 * ln2, scale + Math.log(rows[1][4]), 1e-10);
+        }
+    }
+
+    // With lambda=0, E approaches mu/(mu+psi) and log D changes by -(mu+psi)*h.
+    // Changing psi on the same workspace checks both E continuity and accumulated scales.
+    private static void checkReactionWithChangingSamplingRate() {
+        try (QuaSSENativeIntegrator owner = "native".equals(System.getProperty("test.quasse.integration"))
+                ? new QuaSSENativeIntegrator(7, 2) : null) {
+            double[][] rows = new double[2][14];
+            double[] birth = new double[3], death = {3, 3, 3};
+            rows[0][0] = .2;
+            rows[1][0] = 2;
+            double scale = identitySegment(owner, rows, birth, death, 1200, 2);
+            double e = 3.0 / 1203;
+            Assert.assertEquals(e, rows[0][0], 1e-14);
+            scale += identitySegment(owner, rows, birth, death, 2, .25);
+            Assert.assertEquals(.6 + (e - .6) * Math.exp(-1.25), rows[0][0], 1e-14);
+            Assert.assertEquals(Math.log(2) - 2406 - 1.25, scale + Math.log(rows[1][0]), 1e-10);
+        }
+    }
+
+    // For pure birth plus sampling and E0=1, E=(lambda+psi)/(lambda+psi*exp(kappa*h)).
+    // One severe half-step must resolve its two vanishing weights even beside a healthy bin.
+    private static void checkSevereGrowthWithSampling() {
+        double[][] rows = new double[2][14];
+        rows[0][0] = rows[1][0] = rows[1][2] = 1;
+        double[] birth = {1e5, 0, 0}, death = new double[3];
+        double psi = 1e-320;
+        double logRatio = Math.log(birth[0]) - Math.log(psi);
+        // At h=.01 the departure from one is resolvable, so a second step composes accurately.
+        double firstE = Math.exp(logRatio - 1000);
+        double[][] first = {rows[0].clone(), rows[1].clone()};
+        double firstScale = SSEUtils.propagateReaction(first, new double[2][14], birth, death, psi,
+                .01, 3, 1, 2, true, birth[0], birth[0]);
+        double[][] probability = {rows[0].clone()};
+        SSEUtils.propagateEandDinTQuaSSEInPlaceSSTJavaFftService(probability, null, birth, death, psi, .01, 3, 0);
+        Assert.assertEquals(firstE, probability[0][0], firstE * 1e-11);
+        Assert.assertEquals(firstE, first[0][0], firstE * 1e-11);
+        Assert.assertEquals(2 * logRatio - 1000, firstScale + Math.log(first[1][0]), 1e-10);
+        try (QuaSSENativeIntegrator owner = "native".equals(System.getProperty("test.quasse.integration"))
+                ? new QuaSSENativeIntegrator(7, 2) : null) {
+            double scale = identitySegment(owner, rows, birth, death, psi, .02);
+            Assert.assertEquals(2 * logRatio - 2000, scale + Math.log(rows[1][0]), 1e-10);
+            Assert.assertEquals(0, scale + Math.log(rows[1][2]), 1e-10);
         }
     }
 

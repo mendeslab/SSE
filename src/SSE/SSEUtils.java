@@ -40,6 +40,8 @@ import java.util.Arrays;
 
 public class SSEUtils {
 
+    private static final double LN2 = Math.log(2.0);
+    static final double REACTION_HEADROOM = 256 * LN2;
     private static final double SQRT2PI = Math.sqrt(2 * Math.PI);
 
     /**
@@ -58,7 +60,9 @@ public class SSEUtils {
      */
     public static void propagateEandDinTQuaSSEInPlace(double[][] esDsAtNode, double[][] scratchAtNode,
             double[] birthRate, double[] deathRate, double psi, double dt, int nUsefulTraitBins, int nDimensionsD) {
-        propagateReaction(esDsAtNode, scratchAtNode, birthRate, deathRate, psi, dt, nUsefulTraitBins, nDimensionsD, 1, false, 0);
+        double growing = nDimensionsD == 0 ? maxRateSum(birthRate, deathRate, psi, nUsefulTraitBins, true) : 0;
+        propagateReaction(esDsAtNode, scratchAtNode, birthRate, deathRate, psi, dt, nUsefulTraitBins,
+                nDimensionsD, 1, false, 0, growing);
     }
 
     /**
@@ -77,40 +81,89 @@ public class SSEUtils {
      */
     public static void propagateEandDinTQuaSSEInPlaceSSTJavaFftService(double[][] esDsAtNode, double[][] scratchAtNode,
             double[] birthRate, double[] deathRate, double psi, double dt, int nUsefulTraitBins, int nDimensionsD) {
-        propagateReaction(esDsAtNode, scratchAtNode, birthRate, deathRate, psi, dt, nUsefulTraitBins, nDimensionsD, 2, false, 0);
+        double growing = nDimensionsD == 0 ? maxRateSum(birthRate, deathRate, psi, nUsefulTraitBins, true) : 0;
+        propagateReaction(esDsAtNode, scratchAtNode, birthRate, deathRate, psi, dt, nUsefulTraitBins,
+                nDimensionsD, 2, false, 0, growing);
     }
 
-    // Return the largest lambda+mu if every bin is extinction dominated. Zero disables the
-    // special reaction when its closed form does not apply.
-    static double maxExtinctionRateSum(double[] birth, double[] death) {
-        double maxSum = 0;
-        for (int i = 0; i < birth.length; ++i) {
-            if (!(death[i] > birth[i])) return 0;
-            maxSum = Math.max(maxSum, birth[i] + death[i]);
+    // Bound attenuation for all bins, or growth for the bins where E=1 can amplify D.
+    static double maxRateSum(double[] birth, double[] death, double psi, int useful, boolean growingOnly) {
+        double peak = 0;
+        for (int i = 0; i < useful; ++i)
+            if (!growingOnly || birth[i] > death[i] + psi)
+                peak = Math.max(peak, birth[i] + death[i] + psi);
+        return peak;
+    }
+
+    // Use scaled weights for B=w+Aq before its terms underflow. In occupied bins the
+    // existing D and scratch rows hold a residual and its rate for log(D*J)=rate*h+residual.
+    private static double propagateLogReaction(double[] e, double[] d, double[] logRates, double[] birth,
+            double[] death, double psi, double h, int useful, int stride) {
+        double maxRate = Double.NEGATIVE_INFINITY;
+        for (int i = 0; i < useful; ++i) {
+            int j = stride * i;
+            double lambda = birth[i], mu = death[i], oldE = e[j];
+            double v = lambda - mu - psi;
+            double kappa = Math.hypot(v, 2 * Math.sqrt(lambda) * Math.sqrt(psi));
+            double rate = kappa, correction = 0;
+            if (psi == 0 && oldE == 1) {
+                // E=1 is an equilibrium only for zero fossil sampling. J=exp((lambda-mu)*h).
+                rate = v;
+            } else {
+                double beta = (lambda + mu + psi + kappa) / 2;
+                double root = beta > 0 ? mu / beta : 0;
+                double eta = v > 0 ? 2 * lambda * psi / (kappa + v) : (kappa - v) / 2;
+                double q = kappa > 0 ? -Math.expm1(-kappa * h) / kappa : h;
+                double a = eta + lambda * (1 - oldE);
+                double logA = Math.log(Math.abs(a));
+                // Rationalized eta = 2*lambda*psi/(kappa+v) can itself be subnormal.
+                if (oldE == 1 && v > 0 && psi > 0)
+                    logA = LN2 + Math.log(lambda) + Math.log(psi) - Math.log(kappa + v);
+                double logTerm = logA + Math.log(q), logW = -kappa * h;
+                double ratio, denominator;
+                if (logTerm <= logW) {
+                    // B=w*(1+Aq/w). For negative Aq from E roundoff, retain B>0.
+                    ratio = Math.copySign(Math.exp(logTerm - logW), a);
+                    denominator = a < 0 ? -Math.expm1(logTerm - logW) : 1 + ratio;
+                    correction = -2 * (a < 0 ? Math.log(denominator) : Math.log1p(ratio));
+                    e[j] = a < 0 ? root + (oldE - root) / denominator : (oldE + root * ratio) / denominator;
+                } else {
+                    // B=Aq*(1+w/Aq). This form never divides by an underflowed w.
+                    if (a < 0) throw new ArithmeticException("Invalid QuaSSE log reaction at bin " + i);
+                    ratio = Math.exp(logW - logTerm);
+                    denominator = 1 + ratio;
+                    rate = -kappa;
+                    correction = -2 * (logTerm + Math.log1p(ratio));
+                    e[j] = (oldE * ratio + root) / denominator;
+                }
+                if (!(denominator > 0) || !Double.isFinite(e[j]))
+                    throw new ArithmeticException("Invalid QuaSSE log reaction at bin " + i);
+            }
+            if (d != null) {
+                if (!Double.isFinite(d[j]) || !Double.isFinite(correction))
+                    throw new ArithmeticException("Invalid QuaSSE log reaction at bin " + i);
+                logRates[i] = rate;
+                if (d[j] > 0) {
+                    maxRate = Math.max(maxRate, rate);
+                    d[j] = Math.log(d[j]) + correction;
+                } else {
+                    d[j] = Double.NEGATIVE_INFINITY;
+                }
+            }
         }
-        return maxSum;
-    }
-
-    // For psi=0 and mu>lambda, k=mu-lambda, w=exp(-k*h), q=(1-w)/k, B=1+lambda*(1-E)*q, J=w/B².
-    // Remove the slowest occupied decay before taking the largest log product. This retains
-    // the ratios between D bins even when their common attenuation cannot be exponentiated.
-    private static double propagateExtinction(double[] e, double[] d, double[] birth, double[] death,
-            double h, int useful, int stride, double minK) {
+        if (d == null) return 0;
+        if (!Double.isFinite(maxRate)) throw new ArithmeticException("Invalid D scale in QuaSSE log reaction.");
+        // D_i = exp(rate_i*h + residual_i). Remove a common rate before multiplying
+        // by h, then shift by the largest remaining log value to retain the row shape.
         double peak = Double.NEGATIVE_INFINITY;
         for (int i = 0; i < useful; ++i) {
             int j = stride * i;
-            double k = death[i] - birth[i], w = Math.exp(-k * h), q = -Math.expm1(-k * h) / k;
-            double u = birth[i] * (1 - e[j]) * q;
-            // Enew is a weighted mean of old E and 1. The positive numerator avoids
-            // cancellation when Enew is small; its complement is stable for small w.
-            e[j] = w < 0.5 ? 1 - (1 - e[j]) * w / (1 + u) : (w * e[j] + k * q + u) / (1 + u);
-            if (!Double.isFinite(e[j]) || !(u > -1) || !Double.isFinite(u) || !Double.isFinite(d[j]))
-                throw new ArithmeticException("Invalid QuaSSE extinction reaction at bin " + i);
-            d[j] = d[j] > 0 ? Math.log(d[j]) - (k - minK) * h - 2 * Math.log1p(u) : Double.NEGATIVE_INFINITY;
+            if (d[j] == Double.NEGATIVE_INFINITY) continue;
+            d[j] += (logRates[i] - maxRate) * h;
             peak = Math.max(peak, d[j]);
         }
-        double scale = peak - minK * h;
-        if (!Double.isFinite(scale)) throw new ArithmeticException("Invalid D scale in QuaSSE extinction reaction.");
+        double scale = maxRate * h + peak;
+        if (!Double.isFinite(scale)) throw new ArithmeticException("Invalid D scale in QuaSSE log reaction.");
         for (int i = 0; i < useful; ++i) d[stride * i] = Math.exp(d[stride * i] - peak);
         return scale;
     }
@@ -147,24 +200,23 @@ public class SSEUtils {
     // E-only calls need no D workspace. Only the branch likelihood requests single-row rescaling.
     static double propagateReaction(double[][] esDsAtNode, double[][] scratchAtNode, double[] birthRate,
             double[] deathRate, double psi, double dt, int nUsefulTraitBins, int nDimensionsD, int stride, boolean scaleD,
-            double maxExtinctionRateSum) {
+            double maxRateSum, double maxGrowingSum) {
         if (dt == 0) return 0;
-        final double headroom = 256 * Math.log(2);
-        if (maxExtinctionRateSum * dt > headroom) {
-            double minK = Double.POSITIVE_INFINITY;
-            // A bin above both lower bounds must finish above 2^-512 since
-            // d log(D)/dt >= -(lambda+mu). The ordinary reaction then has ample headroom.
-            for (int i = 0; i < nUsefulTraitBins; ++i) {
-                double d = esDsAtNode[1][stride * i];
-                if (d >= 0x1p-256 && (birthRate[i] + deathRate[i]) * dt <= headroom) {
-                    minK = 0;
+        double scale = scaleD ? rescaleDIfNeeded(esDsAtNode[1], nUsefulTraitBins, stride) : 0;
+        boolean useLog = maxGrowingSum * dt > REACTION_HEADROOM;
+        if (!useLog && scaleD && maxRateSum * dt > REACTION_HEADROOM) {
+            // Dnew >= Dold*exp(-(lambda+mu+psi)*h). One such bin keeps the peak above 2^-512.
+            useLog = true;
+            for (int i = 0; i < nUsefulTraitBins; ++i)
+                if (esDsAtNode[1][stride * i] >= 0x1p-256
+                        && (birthRate[i] + deathRate[i] + psi) * dt <= REACTION_HEADROOM) {
+                    useLog = false;
                     break;
                 }
-                if (d > 0) minK = Math.min(minK, deathRate[i] - birthRate[i]);
-            }
-            if (minK > 0) return propagateExtinction(esDsAtNode[0], esDsAtNode[1], birthRate, deathRate,
-                    dt, nUsefulTraitBins, stride, minK);
         }
+        if (useLog && (scaleD || nDimensionsD == 0))
+            return scale + propagateLogReaction(esDsAtNode[0], scaleD ? esDsAtNode[1] : null,
+                    scaleD ? scratchAtNode[1] : null, birthRate, deathRate, psi, dt, nUsefulTraitBins, stride);
         for (int i = 0; i < nUsefulTraitBins; ++i) {
             double ithLambda = birthRate[i];
             double ithMu = deathRate[i];
@@ -191,26 +243,35 @@ public class SSEUtils {
             if (nDimensionsD > 0) scratchAtNode[1][i] = dFactor;
         }
         // Preserve existing negative-D roundoff treatment; padding and imaginary entries are untouched.
-        boolean aboveThreshold = false;
+        boolean aboveThreshold = false, tooLarge = false;
         for (int d = 1; d <= nDimensionsD; ++d)
             for (int i = 0; i < nUsefulTraitBins; ++i) {
                 int j = stride * i;
                 if (esDsAtNode[d][j] < 0) esDsAtNode[d][j] = 0;
                 else esDsAtNode[d][j] *= scratchAtNode[1][i];
-                if (scaleD) aboveThreshold |= esDsAtNode[d][j] >= 0x1p-256;
+                if (scaleD) {
+                    aboveThreshold |= esDsAtNode[d][j] >= 0x1p-256;
+                    tooLarge |= esDsAtNode[d][j] > 0x1p256;
+                }
             }
-        if (!scaleD || aboveThreshold) return 0;
+        if (scaleD && (!aboveThreshold || tooLarge)) scale += rescaleDIfNeeded(esDsAtNode[1], nUsefulTraitBins, stride);
+        return scale;
+    }
+
+    // Keep the stored peak in [2^-256,2^256]. A binary shift outside that range is
+    // recorded once in the branch accumulator before reaction or transport.
+    private static double rescaleDIfNeeded(double[] row, int nUsefulTraitBins, int stride) {
         // The likelihood has one D row. D represents storedD * exp(logScale), so shifting its
         // peak into [1,2) contributes the original binary exponent times ln(2) to logScale.
-        double[] row = esDsAtNode[1];
         double peak = 0;
         for (int i = 0; i < nUsefulTraitBins; ++i) peak = Math.max(peak, row[stride * i]);
-        if (!(peak > 0)) throw new ArithmeticException("Invalid D normalization after QuaSSE reaction.");
+        if (peak >= 0x1p-256 && peak <= 0x1p256) return 0;
+        if (!(peak > 0) || !Double.isFinite(peak)) throw new ArithmeticException("Invalid D normalization after QuaSSE reaction.");
         int exponent = Math.getExponent(peak);
         // getExponent uses one sentinel for subnormals; shift into the normal range first.
         if (peak < Double.MIN_NORMAL) exponent = Math.getExponent(Math.scalb(peak, 54)) - 54;
         for (int i = 0; i < nUsefulTraitBins; ++i) row[stride * i] = Math.scalb(row[stride * i], -exponent);
-        return exponent * Math.log(2);
+        return exponent * LN2;
     }
 
     /*
