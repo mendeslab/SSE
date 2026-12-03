@@ -58,7 +58,7 @@ public class SSEUtils {
      */
     public static void propagateEandDinTQuaSSEInPlace(double[][] esDsAtNode, double[][] scratchAtNode,
             double[] birthRate, double[] deathRate, double psi, double dt, int nUsefulTraitBins, int nDimensionsD) {
-        propagateReaction(esDsAtNode, scratchAtNode, birthRate, deathRate, psi, dt, nUsefulTraitBins, nDimensionsD, 1, false);
+        propagateReaction(esDsAtNode, scratchAtNode, birthRate, deathRate, psi, dt, nUsefulTraitBins, nDimensionsD, 1, false, 0);
     }
 
     /**
@@ -77,7 +77,42 @@ public class SSEUtils {
      */
     public static void propagateEandDinTQuaSSEInPlaceSSTJavaFftService(double[][] esDsAtNode, double[][] scratchAtNode,
             double[] birthRate, double[] deathRate, double psi, double dt, int nUsefulTraitBins, int nDimensionsD) {
-        propagateReaction(esDsAtNode, scratchAtNode, birthRate, deathRate, psi, dt, nUsefulTraitBins, nDimensionsD, 2, false);
+        propagateReaction(esDsAtNode, scratchAtNode, birthRate, deathRate, psi, dt, nUsefulTraitBins, nDimensionsD, 2, false, 0);
+    }
+
+    // Return the largest lambda+mu if every bin is extinction dominated. Zero disables the
+    // special reaction when its closed form does not apply.
+    static double maxExtinctionRateSum(double[] birth, double[] death) {
+        double maxSum = 0;
+        for (int i = 0; i < birth.length; ++i) {
+            if (!(death[i] > birth[i])) return 0;
+            maxSum = Math.max(maxSum, birth[i] + death[i]);
+        }
+        return maxSum;
+    }
+
+    // For psi=0 and mu>lambda, k=mu-lambda, w=exp(-k*h), q=(1-w)/k, B=1+lambda*(1-E)*q, J=w/B².
+    // Remove the slowest occupied decay before taking the largest log product. This retains
+    // the ratios between D bins even when their common attenuation cannot be exponentiated.
+    private static double propagateExtinction(double[] e, double[] d, double[] birth, double[] death,
+            double h, int useful, int stride, double minK) {
+        double peak = Double.NEGATIVE_INFINITY;
+        for (int i = 0; i < useful; ++i) {
+            int j = stride * i;
+            double k = death[i] - birth[i], w = Math.exp(-k * h), q = -Math.expm1(-k * h) / k;
+            double u = birth[i] * (1 - e[j]) * q;
+            // Enew is a weighted mean of old E and 1. The positive numerator avoids
+            // cancellation when Enew is small; its complement is stable for small w.
+            e[j] = w < 0.5 ? 1 - (1 - e[j]) * w / (1 + u) : (w * e[j] + k * q + u) / (1 + u);
+            if (!Double.isFinite(e[j]) || !(u > -1) || !Double.isFinite(u) || !Double.isFinite(d[j]))
+                throw new ArithmeticException("Invalid QuaSSE extinction reaction at bin " + i);
+            d[j] = d[j] > 0 ? Math.log(d[j]) - (k - minK) * h - 2 * Math.log1p(u) : Double.NEGATIVE_INFINITY;
+            peak = Math.max(peak, d[j]);
+        }
+        double scale = peak - minK * h;
+        if (!Double.isFinite(scale)) throw new ArithmeticException("Invalid D scale in QuaSSE extinction reaction.");
+        for (int i = 0; i < useful; ++i) d[stride * i] = Math.exp(d[stride * i] - peak);
+        return scale;
     }
 
     // At fixed trait x, λ is speciation, μ is extinction, and ψ is non-removing fossil sampling.
@@ -111,8 +146,25 @@ public class SSEUtils {
     // bins are updated. D multipliers are contiguous in scratchAtNode[1], regardless of stride;
     // E-only calls need no D workspace. Only the branch likelihood requests single-row rescaling.
     static double propagateReaction(double[][] esDsAtNode, double[][] scratchAtNode, double[] birthRate,
-            double[] deathRate, double psi, double dt, int nUsefulTraitBins, int nDimensionsD, int stride, boolean scaleD) {
+            double[] deathRate, double psi, double dt, int nUsefulTraitBins, int nDimensionsD, int stride, boolean scaleD,
+            double maxExtinctionRateSum) {
         if (dt == 0) return 0;
+        final double headroom = 256 * Math.log(2);
+        if (maxExtinctionRateSum * dt > headroom) {
+            double minK = Double.POSITIVE_INFINITY;
+            // A bin above both lower bounds must finish above 2^-512 since
+            // d log(D)/dt >= -(lambda+mu). The ordinary reaction then has ample headroom.
+            for (int i = 0; i < nUsefulTraitBins; ++i) {
+                double d = esDsAtNode[1][stride * i];
+                if (d >= 0x1p-256 && (birthRate[i] + deathRate[i]) * dt <= headroom) {
+                    minK = 0;
+                    break;
+                }
+                if (d > 0) minK = Math.min(minK, deathRate[i] - birthRate[i]);
+            }
+            if (minK > 0) return propagateExtinction(esDsAtNode[0], esDsAtNode[1], birthRate, deathRate,
+                    dt, nUsefulTraitBins, stride, minK);
+        }
         for (int i = 0; i < nUsefulTraitBins; ++i) {
             double ithLambda = birthRate[i];
             double ithMu = deathRate[i];

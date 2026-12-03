@@ -954,10 +954,13 @@ public class QuaSSEDistribution extends QuaSSEProcess {
             return integrateNativeSegment(rows, owner, dt, (int) intervals, lowRes, samplingRate, spectrum, rates, scaleD);
         } else {
             // Compatibility: preserve the existing int-loop limitation outside JNI's step-count range.
+            double maxExtinctionRateSum = scaleD && samplingRate == 0
+                    ? SSEUtils.maxExtinctionRateSum(lowRes ? rates.birthLo : rates.birthHi,
+                            lowRes ? rates.deathLo : rates.deathHi) : 0;
             double logScale = 0;
             for (int i = 0; i < intervals; ++i)
                 logScale += integrateStep(rows, scratch, transformed, dt, lowRes, owner, samplingRate,
-                        spectrum, rates, scaleD);
+                        spectrum, rates, scaleD, maxExtinctionRateSum);
             return logScale;
         }
     }
@@ -1155,37 +1158,40 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     protected void doIntegrateInPlace(int nodeIdx, double dt, boolean lowRes) {
         integrateStep((lowRes ? esDsLo : esDsHi)[nodeIdx], (lowRes ? scratchLo : scratchHi)[nodeIdx],
                 (lowRes ? fftBufferEsDsLo : fftBufferEsDsHi)[nodeIdx], dt, lowRes, lowRes ? nativeLo : nativeHi,
-                fossilSamplingRate, lowRes ? fftFYLo : fftFYHi, ratesAt(nodeIdx), false);
+                fossilSamplingRate, lowRes ? fftFYLo : fftFYHi, ratesAt(nodeIdx), false, 0);
     }
 
     // Strang splitting: reaction half-steps surround transport with the prepared full-dt kernel.
     private double integrateStep(double[][] rows, double[][] scratch, double[][] transformed,
             double dt, boolean lowRes, QuaSSENativeIntegrator owner, double samplingRate, double[] spectrum,
-            Rates rates, boolean scaleD) {
+            Rates rates, boolean scaleD, double maxExtinctionRateSum) {
         if (owner != null) {
             return integrateNativeSegment(rows, owner, dt, 1, lowRes, samplingRate, spectrum, rates, scaleD);
         }
-        double logScale = propagateReaction(rows, scratch, dt / 2, lowRes, false, samplingRate, rates, scaleD);
+        double logScale = propagateReaction(rows, scratch, dt / 2, lowRes, false, samplingRate, rates,
+                scaleD, maxExtinctionRateSum);
         propagateXInPlace(rows, transformed, scratch, lowRes);
         // E and D are real. An imaginary FFT residual escapes the reaction's attenuation
         // and can leak back into a much smaller real likelihood at the next transform.
         for (double[] row : rows)
             for (int i = 1; i < row.length; i += 2) row[i] = 0;
-        return logScale + propagateReaction(rows, scratch, dt / 2, lowRes, false, samplingRate, rates, scaleD);
+        return logScale + propagateReaction(rows, scratch, dt / 2, lowRes, false, samplingRate, rates,
+                scaleD, maxExtinctionRateSum);
     }
 
     @Override
     public void propagateTInPlace(double[][] esDsAtNode, double[][] scratchAtNode, double dt, boolean lowRes, boolean jtranforms) {
-        propagateReaction(esDsAtNode, scratchAtNode, dt, lowRes, jtranforms, fossilSamplingRate, global, false);
+        propagateReaction(esDsAtNode, scratchAtNode, dt, lowRes, jtranforms, fossilSamplingRate, global, false, 0);
     }
 
     // Pass the rate explicitly so Q propagation cannot mutate the data-likelihood model.
     private double propagateReaction(double[][] esDsAtNode, double[][] scratchAtNode, double dt,
-            boolean lowRes, boolean jtranforms, double samplingRate, Rates rates, boolean scaleD) {
+            boolean lowRes, boolean jtranforms, double samplingRate, Rates rates, boolean scaleD,
+            double maxExtinctionRateSum) {
         double[] birth = lowRes ? rates.birthLo : rates.birthHi;
         double[] death = lowRes ? rates.deathLo : rates.deathHi;
         return SSEUtils.propagateReaction(esDsAtNode, scratchAtNode, birth, death, samplingRate, dt,
-                birth.length, esDsAtNode.length - 1, jtranforms ? 1 : 2, scaleD);
+                birth.length, esDsAtNode.length - 1, jtranforms ? 1 : 2, scaleD, maxExtinctionRateSum);
     }
 
     // JTransforms version

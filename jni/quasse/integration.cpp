@@ -3,6 +3,7 @@
 #include "native_support.h"
 #include <algorithm>
 #include <cmath>
+#include <numbers>
 #include <vector>
 #include <sstream>
 
@@ -78,6 +79,31 @@ public:
         birth(size), death(size), dFactors(size), lowerRoot(size), rootOffsetRate(size),
         decayFullStep(size), decayIntegralFullStep(size), decayHalfStep(size), decayIntegralHalfStep(size) {}
 
+    // For psi=0 and mu>lambda, k=mu-lambda, w=exp(-k*h), q=(1-w)/k, B=1+lambda*(1-E)*q, J=w/B².
+    // Factor exp(-minK*h) out of occupied D bins before forming J. Subtracting the largest
+    // remaining log product preserves row shape even when every unscaled J rounds to zero.
+    double propagateExtinction(int useful, const std::vector<double>& decayFactor,
+                               const std::vector<double>& decayIntegral, double h, double minK) {
+        double* e = real->current.get();
+        double* d = e + fft.size;
+        double peak = -INFINITY;
+        for (int i = 0; i < useful; ++i) {
+            const double k = death[i] - birth[i], q = decayIntegral[i], w = decayFactor[i];
+            const double u = birth[i] * (1 - e[i]) * q;
+            // Enew is a weighted mean of old E and 1. Use its complement only when w is
+            // small; the positive numerator retains small Enew near the start of a reaction.
+            e[i] = w < 0.5 ? 1 - (1 - e[i]) * w / (1 + u) : (w * e[i] + k * q + u) / (1 + u);
+            if (!std::isfinite(e[i]) || !(u > -1) || !std::isfinite(u) || !std::isfinite(d[i]))
+                throw std::runtime_error("Invalid QuaSSE extinction reaction.");
+            d[i] = d[i] > 0 ? std::log(d[i]) - (k - minK) * h - 2 * std::log1p(u) : -INFINITY;
+            peak = std::max(peak, d[i]);
+        }
+        const double scale = peak - minK * h;
+        if (!std::isfinite(scale)) throw std::runtime_error("Invalid D scale in QuaSSE extinction reaction.");
+        for (int i = 0; i < useful; ++i) d[i] = std::exp(d[i] - peak);
+        return scale;
+    }
+
     // At fixed trait x, λ is speciation, μ is extinction, and ψ is non-removing fossil sampling.
     // E is the probability of no sampled descendants; D is the descendant-subtree likelihood.
     // Exactly solves E′ = μ − (λ + μ + ψ)E + λE² and D′ = [2λE − (λ + μ + ψ)]D backward
@@ -99,7 +125,22 @@ public:
     // E-only execution needs no D factor. Only the branch likelihood requests D rescaling.
     double propagateT(int useful, const std::vector<double>& decayFactor,
                     const std::vector<double>& decayIntegral,
-                    double psi, double duration, bool scaleD) {
+                    double psi, double duration, bool scaleD, double maxExtinctionRateSum) {
+        constexpr double headroom = 256 * std::numbers::ln2;
+        if (maxExtinctionRateSum * duration > headroom) {
+            const auto* d = real->current.get() + fft.size;
+            double minK = INFINITY;
+            // Dnew >= Dold * exp(-(lambda+mu)*h). One bin satisfying both bounds
+            // therefore keeps the peak above 2^-512 in the ordinary reaction.
+            for (int i = 0; i < useful; ++i) {
+                if (d[i] >= 0x1p-256 && (birth[i] + death[i]) * duration <= headroom) {
+                    minK = 0;
+                    break;
+                }
+                if (d[i] > 0) minK = std::min(minK, death[i] - birth[i]);
+            }
+            if (minK > 0) return propagateExtinction(useful, decayFactor, decayIntegral, duration, minK);
+        }
         // Reduce the validity checks across bins so the reaction can run in SIMD lanes.
         bool anyInvalid = false;
         for (int i = 0; i < useful; ++i) {
@@ -155,9 +196,13 @@ public:
         // For positive v, η = (κ − v)/2 would cancel; use η = 2λψ/(κ + v) instead.
         // q = (1 − w)/κ uses expm1, with q = h at κ = 0 (including λ = μ, ψ = 0).
         // Full-step coefficients follow w(2h) = w(h)² and q(2h) = q(h)(1 + w(h)).
-        // Refresh every segment, even when only dt or ψ changes; no exponentials or square
-        // roots occur inside the timestep loop. These arrays cache storage, not model state.
+        // Refresh every segment, even when only dt or ψ changes. Ordinary timesteps then
+        // need no exponentials or square roots. These arrays cache storage, not model state.
+        bool extinctionDominates = scaleD && psi == 0;
+        double maxRateSum = 0;
         for (int i = 0; i < useful; ++i) {
+            extinctionDominates &= death[i] > birth[i];
+            maxRateSum = std::max(maxRateSum, birth[i] + death[i]);
             const double netRateMinusSampling = birth[i] - death[i] - psi;
             const double kappa = std::hypot(netRateMinusSampling, 2 * std::sqrt(birth[i]) * std::sqrt(psi));
             const double upperRootRate = (birth[i] + death[i] + psi + kappa) / 2;
@@ -170,12 +215,15 @@ public:
             decayFullStep[i] = decayHalfStep[i] * decayHalfStep[i];
             decayIntegralFullStep[i] = decayIntegralHalfStep[i] * (1 + decayHalfStep[i]);
         }
-        double logScale = propagateT(useful, decayHalfStep, decayIntegralHalfStep, psi, dt / 2, scaleD);
+        const double extinctionRateSum = extinctionDominates ? maxRateSum : 0;
+        double logScale = propagateT(useful, decayHalfStep, decayIntegralHalfStep, psi, dt / 2,
+                                     scaleD, extinctionRateSum);
         for (int step = 0; step < steps; ++step) {
             real->propagate(kernel, left, right);
             const bool last = step == steps - 1;
             logScale += propagateT(useful, last ? decayHalfStep : decayFullStep,
-                                   last ? decayIntegralHalfStep : decayIntegralFullStep, psi, last ? dt / 2 : dt, scaleD);
+                                   last ? decayIntegralHalfStep : decayIntegralFullStep, psi,
+                                   last ? dt / 2 : dt, scaleD, extinctionRateSum);
         }
         for (std::size_t i = 0; i < bins; ++i) {
             original[2 * i] = real->current.get()[i];

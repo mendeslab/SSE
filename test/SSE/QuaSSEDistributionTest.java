@@ -2206,7 +2206,7 @@ public class QuaSSEDistributionTest {
     // Endpoint normalization can hide a lost branch scale. A single sampled lineage gives an
     // analytic log multiplier and a nonuniform row whose shape must survive repeated rescaling.
     @Test
-    public void testGradualBranchUnderflow() {
+    public void testBranchUnderflow() {
         ConstantLinkFn birth = new ConstantLinkFn(), death = new ConstantLinkFn();
         birth.initByName("yV", "0");
         RealParameter mu = new RealParameter("0");
@@ -2218,9 +2218,44 @@ public class QuaSSEDistributionTest {
         double baseline = evaluate(d);
         double[] expected = d.getEsDsAtNode(0, true)[1].clone();
         Assert.assertTrue(Arrays.stream(expected).max().orElseThrow() > expected[0]);
-        mu.setValue(70.0);
-        Assert.assertEquals(baseline - 980, evaluate(d), 1e-9);
-        Assert.assertArrayEquals(expected, d.getEsDsAtNode(0, true)[1], 1e-10);
+        // Each half-reaction lasts 0.125. Its log multiplier is -8.75 or -1050.
+        for (double rate : new double[]{70, 8400}) {
+            mu.setValue(rate);
+            Assert.assertEquals(baseline - 14 * rate, evaluate(d), 1e-9);
+            Assert.assertArrayEquals(expected, d.getEsDsAtNode(0, true)[1], 1e-10);
+        }
+    }
+
+    // Unequal rates and non-equilibrium E exercise the denominator that pure extinction misses.
+    // Identity transport isolates the same analytic flow across Java half-steps and native fused steps.
+    @Test
+    public void testExtinctionReactionWithUnequalRates() {
+        double[] birth = {0, 400, 500}, death = {.25, 1450, 1550.5};
+        for (double edge : new double[]{0, 1}) {
+            double[][] rows = {{.1, 0, .25, 0, .75, 0, 0, 0, 0, 0}, {edge, 0, 2, 0, .5, 0, 0, 0, 0, 0}};
+            double scale = 0;
+            if ("native".equals(System.getProperty("test.quasse.integration"))) {
+                double[] identity = {1, 0, 1, 0, 1, 0, 1, 0, 1, 0};
+                try (QuaSSENativeIntegrator segment = new QuaSSENativeIntegrator(5, 2)) {
+                    scale = segment.integrateSegment(rows, birth, death, identity, 0, .5, 2, 0, 1, true);
+                }
+            } else {
+                double[][] scratch = new double[2][10];
+                double maxRateSum = SSEUtils.maxExtinctionRateSum(birth, death);
+                for (int i = 0; i < 4; ++i)
+                    scale += SSEUtils.propagateReaction(rows, scratch, birth, death, 0, .25, 3, 1, 2, true, maxRateSum);
+            }
+            Assert.assertArrayEquals(new double[]{.2990792952357356, 0, 1, 0, 1, 0, 0, 0, 0, 0}, rows[0], 1e-13);
+            if (edge == 0) {
+                // 80-digit scalar solution over the full interval, including each initial D.
+                Assert.assertEquals(-1049.809481676002, scale + Math.log(rows[1][2]), 1e-10);
+                Assert.assertEquals(-1051.418001875950, scale + Math.log(rows[1][4]), 1e-10);
+                Assert.assertEquals(0, rows[1][0], 0);
+            } else {
+                Assert.assertEquals(0, scale, 0);
+                Assert.assertEquals(Math.exp(-.25), rows[1][0], 1e-14);
+            }
+        }
     }
 
     // Root crossings must resize the prior, with time == tc consistently coarse and empty segments
