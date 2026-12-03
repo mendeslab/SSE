@@ -72,8 +72,14 @@ public final class QuaSSENativeIntegrator implements AutoCloseable {
      */
     public void integrateSegment(double[][] esDs, double[] birthRates, double[] deathRates,
             double[] kernelSpectrum, double psi, double dt, int steps, int leftPadding, int rightPadding) {
+        integrateSegment(esDs, birthRates, deathRates, kernelSpectrum, psi, dt, steps, leftPadding, rightPadding, false);
+    }
+
+    // The branch likelihood may rescale its single D row. Return the removed log scale.
+    double integrateSegment(double[][] esDs, double[] birthRates, double[] deathRates, double[] kernelSpectrum,
+            double psi, double dt, int steps, int left, int right, boolean scaleD) {
         try {
-            state.integrateSegment(esDs, birthRates, deathRates, kernelSpectrum, psi, dt, steps, leftPadding, rightPadding);
+            return state.integrateSegment(esDs, birthRates, deathRates, kernelSpectrum, psi, dt, steps, left, right, scaleD);
         } finally {
             Reference.reachabilityFence(this);
         }
@@ -90,10 +96,10 @@ public final class QuaSSENativeIntegrator implements AutoCloseable {
         }
 
         // Hold the ownership lock for the whole segment, excluding explicit and automatic cleanup.
-        synchronized void integrateSegment(double[][] esDs, double[] birth, double[] death,
-                double[] kernel, double psi, double dt, int steps, int left, int right) {
+        synchronized double integrateSegment(double[][] esDs, double[] birth, double[] death,
+                double[] kernel, double psi, double dt, int steps, int left, int right, boolean scaleD) {
             if (handle == 0) throw new IllegalStateException("QuaSSE integrator has been closed.");
-            integrateSegmentNative(handle, esDs, birth, death, kernel, psi, dt, steps, left, right);
+            return integrateSegmentWithScaleNative(handle, esDs, birth, death, kernel, psi, dt, steps, left, right, scaleD);
         }
 
         // Repeated cleanup is harmless, including close followed by garbage collection.
@@ -109,6 +115,6 @@ public final class QuaSSENativeIntegrator implements AutoCloseable {
     private static native void propagateXNative(long handle, double[][] esDs, double[] kernel,
                                                 int leftPadding, int rightPadding);
     private static native void destroy(long handle);
-    private static native void integrateSegmentNative(long handle, double[][] esDs, double[] birth,
-            double[] death, double[] kernel, double psi, double dt, int steps, int leftPadding, int rightPadding);
+    private static native double integrateSegmentWithScaleNative(long handle, double[][] esDs, double[] birth,
+            double[] death, double[] kernel, double psi, double dt, int steps, int leftPadding, int rightPadding, boolean scaleD);
 }

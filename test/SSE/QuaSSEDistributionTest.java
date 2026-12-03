@@ -2203,6 +2203,26 @@ public class QuaSSEDistributionTest {
         }
     }
 
+    // Endpoint normalization can hide a lost branch scale. A single sampled lineage gives an
+    // analytic log multiplier and a nonuniform row whose shape must survive repeated rescaling.
+    @Test
+    public void testGradualBranchUnderflow() {
+        ConstantLinkFn birth = new ConstantLinkFn(), death = new ConstantLinkFn();
+        birth.initByName("yV", "0");
+        RealParameter mu = new RealParameter("0");
+        death.initByName("yV", mu);
+        QuaSSEDistribution d = fossilDistribution("A;", 0, true, 256, .02, .25, 5, 2,
+                "origin", new RealParameter("14"), "conditionOnRoot", false, "conditionOnSampling", false,
+                "diffusion", new RealParameter("0.000001"), "fossilSamplingRate", new RealParameter("0"),
+                "q2mLambda", birth, "q2mMu", death);
+        double baseline = evaluate(d);
+        double[] expected = d.getEsDsAtNode(0, true)[1].clone();
+        Assert.assertTrue(Arrays.stream(expected).max().orElseThrow() > expected[0]);
+        mu.setValue(70.0);
+        Assert.assertEquals(baseline - 980, evaluate(d), 1e-9);
+        Assert.assertArrayEquals(expected, d.getEsDsAtNode(0, true)[1], 1e-10);
+    }
+
     // Root crossings must resize the prior, with time == tc consistently coarse and empty segments
     // acting as identities. Fixed-tree reference values never exercise these transitions.
     @Test

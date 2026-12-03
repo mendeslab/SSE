@@ -58,7 +58,7 @@ public class SSEUtils {
      */
     public static void propagateEandDinTQuaSSEInPlace(double[][] esDsAtNode, double[][] scratchAtNode,
             double[] birthRate, double[] deathRate, double psi, double dt, int nUsefulTraitBins, int nDimensionsD) {
-        propagateReaction(esDsAtNode, scratchAtNode, birthRate, deathRate, psi, dt, nUsefulTraitBins, nDimensionsD, 1);
+        propagateReaction(esDsAtNode, scratchAtNode, birthRate, deathRate, psi, dt, nUsefulTraitBins, nDimensionsD, 1, false);
     }
 
     /**
@@ -77,7 +77,7 @@ public class SSEUtils {
      */
     public static void propagateEandDinTQuaSSEInPlaceSSTJavaFftService(double[][] esDsAtNode, double[][] scratchAtNode,
             double[] birthRate, double[] deathRate, double psi, double dt, int nUsefulTraitBins, int nDimensionsD) {
-        propagateReaction(esDsAtNode, scratchAtNode, birthRate, deathRate, psi, dt, nUsefulTraitBins, nDimensionsD, 2);
+        propagateReaction(esDsAtNode, scratchAtNode, birthRate, deathRate, psi, dt, nUsefulTraitBins, nDimensionsD, 2, false);
     }
 
     // At fixed trait x, λ is speciation, μ is extinction, and ψ is non-removing fossil sampling.
@@ -109,10 +109,10 @@ public class SSEUtils {
     //
     // stride is 1 for contiguous real data and 2 for interleaved complex data. Only real useful
     // bins are updated. D multipliers are contiguous in scratchAtNode[1], regardless of stride;
-    // E-only calls neither calculate those multipliers nor access a D workspace row.
-    private static void propagateReaction(double[][] esDsAtNode, double[][] scratchAtNode, double[] birthRate,
-            double[] deathRate, double psi, double dt, int nUsefulTraitBins, int nDimensionsD, int stride) {
-        if (dt == 0) return;
+    // E-only calls need no D workspace. Only the branch likelihood requests single-row rescaling.
+    static double propagateReaction(double[][] esDsAtNode, double[][] scratchAtNode, double[] birthRate,
+            double[] deathRate, double psi, double dt, int nUsefulTraitBins, int nDimensionsD, int stride, boolean scaleD) {
+        if (dt == 0) return 0;
         for (int i = 0; i < nUsefulTraitBins; ++i) {
             double ithLambda = birthRate[i];
             double ithMu = deathRate[i];
@@ -139,12 +139,26 @@ public class SSEUtils {
             if (nDimensionsD > 0) scratchAtNode[1][i] = dFactor;
         }
         // Preserve existing negative-D roundoff treatment; padding and imaginary entries are untouched.
+        boolean aboveThreshold = false;
         for (int d = 1; d <= nDimensionsD; ++d)
             for (int i = 0; i < nUsefulTraitBins; ++i) {
                 int j = stride * i;
                 if (esDsAtNode[d][j] < 0) esDsAtNode[d][j] = 0;
                 else esDsAtNode[d][j] *= scratchAtNode[1][i];
+                if (scaleD) aboveThreshold |= esDsAtNode[d][j] >= 0x1p-256;
             }
+        if (!scaleD || aboveThreshold) return 0;
+        // The likelihood has one D row. D represents storedD * exp(logScale), so shifting its
+        // peak into [1,2) contributes the original binary exponent times ln(2) to logScale.
+        double[] row = esDsAtNode[1];
+        double peak = 0;
+        for (int i = 0; i < nUsefulTraitBins; ++i) peak = Math.max(peak, row[stride * i]);
+        if (!(peak > 0)) throw new ArithmeticException("Invalid D normalization after QuaSSE reaction.");
+        int exponent = Math.getExponent(peak);
+        // getExponent uses one sentinel for subnormals; shift into the normal range first.
+        if (peak < Double.MIN_NORMAL) exponent = Math.getExponent(Math.scalb(peak, 54)) - 54;
+        for (int i = 0; i < nUsefulTraitBins; ++i) row[stride * i] = Math.scalb(row[stride * i], -exponent);
+        return exponent * Math.log(2);
     }
 
     /*

@@ -1,4 +1,4 @@
-// Native T/X calculations. Java chooses time steps and handles grids and normalization.
+// Native T/X calculations. Java chooses the grid and time steps and collects likelihood scales.
 #include "SSE_QuaSSENativeIntegrator.h"
 #include "native_support.h"
 #include <algorithm>
@@ -96,10 +96,10 @@ public:
     // Aq is denominatorTerm and B is denominator. Differentiating Enew in e gives J = w/B².
     // J satisfies J′ = [2λE − (λ + μ + ψ)]J, J(0) = 1, so Dnew = Dold * J is exact too.
     // Both updates use old E. Real useful bins are updated first; saved dFactors then update D.
-    // E-only execution needs no D factor. Padding is unchanged.
-    void propagateT(int useful, const std::vector<double>& decayFactor,
+    // E-only execution needs no D factor. Only the branch likelihood requests D rescaling.
+    double propagateT(int useful, const std::vector<double>& decayFactor,
                     const std::vector<double>& decayIntegral,
-                    double psi, double duration) {
+                    double psi, double duration, bool scaleD) {
         // Reduce the validity checks across bins so the reaction can run in SIMD lanes.
         bool anyInvalid = false;
         for (int i = 0; i < useful; ++i) {
@@ -119,18 +119,30 @@ public:
             message << "Invalid QuaSSE reaction: psi=" << psi << ", dt=" << duration;
             throw std::runtime_error(message.str());
         }
+        bool aboveThreshold = false;
         for (int d = 1; d < dimensions; ++d) {
             auto* values = real->current.get() + std::size_t(d) * fft.size;
             // Clipping D first preserves NaN and signed zero.
-            for (int i = 0; i < useful; ++i)
+            for (int i = 0; i < useful; ++i) {
                 values[i] = std::max(values[i], 0.0) * dFactors[i];
+                if (scaleD) aboveThreshold |= values[i] >= 0x1p-256;
+            }
         }
+        if (!scaleD || aboveThreshold) return 0;
+        // A common power-of-two shift preserves the shape of D. The original row equals the
+        // shifted row times exp(exponent * ln(2)), including for a positive subnormal peak.
+        auto* row = real->current.get() + fft.size;
+        const double peak = *std::max_element(row, row + useful);
+        if (!(peak > 0)) throw std::runtime_error("Invalid D normalization after QuaSSE reaction.");
+        const int exponent = std::ilogb(peak);
+        for (int i = 0; i < useful; ++i) row[i] = std::scalbn(row[i], -exponent);
+        return exponent * std::log(2.0);
     }
 
     // Adjacent Strang half-Ts compose to T(dt) for fixed rates: T/2, X, T, ..., X, T/2.
     // X still restores its input boundaries. Combine only within this fixed-resolution segment;
     // Java stores real model values in the even slots of its interleaved rows.
-    void integrate(double psi, double dt, int steps, int left, int right) {
+    double integrate(double psi, double dt, int steps, int left, int right, bool scaleD) {
         if (!real) {
             std::lock_guard lock(preparation_mutex);
             real = std::make_unique<BatchedRealFFT>(fft.size, dimensions);
@@ -158,17 +170,18 @@ public:
             decayFullStep[i] = decayHalfStep[i] * decayHalfStep[i];
             decayIntegralFullStep[i] = decayIntegralHalfStep[i] * (1 + decayHalfStep[i]);
         }
-        propagateT(useful, decayHalfStep, decayIntegralHalfStep, psi, dt / 2);
+        double logScale = propagateT(useful, decayHalfStep, decayIntegralHalfStep, psi, dt / 2, scaleD);
         for (int step = 0; step < steps; ++step) {
             real->propagate(kernel, left, right);
             const bool last = step == steps - 1;
-            propagateT(useful, last ? decayHalfStep : decayFullStep,
-                       last ? decayIntegralHalfStep : decayIntegralFullStep, psi, last ? dt / 2 : dt);
+            logScale += propagateT(useful, last ? decayHalfStep : decayFullStep,
+                                   last ? decayIntegralHalfStep : decayIntegralFullStep, psi, last ? dt / 2 : dt, scaleD);
         }
         for (std::size_t i = 0; i < bins; ++i) {
             original[2 * i] = real->current.get()[i];
             original[2 * i + 1] = 0;
         }
+        return logScale;
     }
 
     // Match SSEUtils: forward, complex product, normalized inverse, real clipping, real restoration.
@@ -284,31 +297,33 @@ JNIEXPORT void JNICALL Java_SSE_QuaSSENativeIntegrator_propagateXNative(JNIEnv* 
 }
 
 // Copy rates once per segment; no JNI calls or allocation occur in the repeated T/X loop.
-JNIEXPORT void JNICALL Java_SSE_QuaSSENativeIntegrator_integrateSegmentNative(JNIEnv* env, jclass, jlong handle,
+JNIEXPORT jdouble JNICALL Java_SSE_QuaSSENativeIntegrator_integrateSegmentWithScaleNative(JNIEnv* env, jclass, jlong handle,
         jobjectArray rows, jdoubleArray birth, jdoubleArray death, jdoubleArray kernel,
-        jdouble psi, jdouble dt, jint steps, jint left, jint right) {
+        jdouble psi, jdouble dt, jint steps, jint left, jint right, jboolean scaleD) {
     try {
         auto* integration = reinterpret_cast<Integration*>(static_cast<std::intptr_t>(handle));
         if (!integration) {
             throw_java(env, "java/lang/IllegalStateException", "QuaSSE integrator has been closed.");
-            return;
+            return 0;
         }
-        if (!integration->readInputs(env, rows, kernel, left, right)) return;
+        if (!integration->readInputs(env, rows, kernel, left, right)) return 0;
         const int useful = integration->fft.size - left - right - 1;
-        if (steps < 0 || integration->dimensions < 1 || !birth || !death
-                || env->GetArrayLength(birth) != useful || env->GetArrayLength(death) != useful) {
+        if (steps < 0 || integration->dimensions < 1 || (scaleD && integration->dimensions != 2)
+                || !birth || !death || env->GetArrayLength(birth) != useful || env->GetArrayLength(death) != useful) {
             throw_java(env, "java/lang/IllegalArgumentException", "Segment requires E with optional D, useful-bin rates and nonnegative steps.");
-            return;
+            return 0;
         }
-        if (steps == 0 || dt == 0) return;
+        if (steps == 0 || dt == 0) return 0;
         env->GetDoubleArrayRegion(birth, 0, useful, integration->birth.data());
-        if (env->ExceptionCheck()) return;
+        if (env->ExceptionCheck()) return 0;
         env->GetDoubleArrayRegion(death, 0, useful, integration->death.data());
-        if (env->ExceptionCheck()) return;
-        integration->integrate(psi, dt, steps, left, right);
+        if (env->ExceptionCheck()) return 0;
+        double logScale = integration->integrate(psi, dt, steps, left, right, scaleD);
         integration->writeOutput(env, rows);
+        return logScale;
     } catch (...) {
         translate_exception(env);
+        return 0;
     }
 }
 

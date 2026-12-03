@@ -921,17 +921,17 @@ public class QuaSSEDistribution extends QuaSSEProcess {
             owner = lowRes ? workspace.lo : workspace.hi;
             spectrumCopy = lowRes ? workspace.spectrumLo : workspace.spectrumHi;
         }
-        integrateSegment(rows, scratch, (lowRes ? fftBufferEsDsLo : fftBufferEsDsHi)[nodeIdx],
+        double segmentScale = integrateSegment(rows, scratch, (lowRes ? fftBufferEsDsLo : fftBufferEsDsHi)[nodeIdx],
                 length, dynamicallyAdjust, maxDt, lowRes, forceRecalcKernel, owner, fossilSamplingRate, spectrumCopy, ratesAt(nodeIdx));
-        logNormalizationFactors[nodeIdx] += normalizeDs(nodeIdx, lowRes, jtransforms);
+        logNormalizationFactors[nodeIdx] += segmentScale + normalizeDs(nodeIdx, lowRes, jtransforms);
     }
 
-    // Advance explicit E/D or E-only storage; the caller alone owns likelihood scaling.
+    // Return the log scale removed from the likelihood D row during this segment.
     // This shares timestep selection, kernels and Strang ordering without inventing a D row for E.
-    private void integrateSegment(double[][] rows, double[][] scratch, double[][] transformed,
+    private double integrateSegment(double[][] rows, double[][] scratch, double[][] transformed,
             double length, boolean dynamicallyAdjust, double maxDt, boolean lowRes, boolean force,
             QuaSSENativeIntegrator owner, double samplingRate, double[] spectrumCopy, Rates rates) {
-        if (length == 0) return;
+        if (length == 0) return 0;
         double intervals = dynamicallyAdjust ? Math.ceil(length / maxDt) : Math.floor(length / maxDt);
         double dt = dynamicallyAdjust ? length / intervals : maxDt;
         // Compatibility: legacy fixed-dt mode drops the remainder. Sampling inputs require dynDt=true;
@@ -948,13 +948,17 @@ public class QuaSSEDistribution extends QuaSSEProcess {
             }
             spectrum = spectrumCopy;
         }
+        boolean scaleD = rows.length == 2; // Branch likelihood has E and D; fossil-sampling probabilities have only E.
         if (owner != null && Double.isFinite(intervals) && intervals >= 0
                 && intervals <= Integer.MAX_VALUE && intervals == Math.rint(intervals)) {
-            integrateNativeSegment(rows, owner, dt, (int) intervals, lowRes, samplingRate, spectrum, rates);
+            return integrateNativeSegment(rows, owner, dt, (int) intervals, lowRes, samplingRate, spectrum, rates, scaleD);
         } else {
             // Compatibility: preserve the existing int-loop limitation outside JNI's step-count range.
+            double logScale = 0;
             for (int i = 0; i < intervals; ++i)
-                integrateStep(rows, scratch, transformed, dt, lowRes, owner, samplingRate, spectrum, rates);
+                logScale += integrateStep(rows, scratch, transformed, dt, lowRes, owner, samplingRate,
+                        spectrum, rates, scaleD);
+            return logScale;
         }
     }
 
@@ -1138,12 +1142,12 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     }
 
     // Copy current inputs into the supplied native owner; owners cache storage, not model state.
-    private void integrateNativeSegment(double[][] rows, QuaSSENativeIntegrator owner,
-            double dt, int steps, boolean lowRes, double samplingRate, double[] spectrum, Rates rates) {
+    private double integrateNativeSegment(double[][] rows, QuaSSENativeIntegrator owner,
+            double dt, int steps, boolean lowRes, double samplingRate, double[] spectrum, Rates rates, boolean scaleD) {
         int[] flanks = lowRes ? nLeftNRightFlanksLo : nLeftNRightFlanksHi;
-        owner.integrateSegment(rows, lowRes ? rates.birthLo : rates.birthHi,
+        return owner.integrateSegment(rows, lowRes ? rates.birthLo : rates.birthHi,
                 lowRes ? rates.deathLo : rates.deathHi, spectrum,
-                samplingRate, dt, steps, flanks[0], flanks[1]);
+                samplingRate, dt, steps, flanks[0], flanks[1], scaleD);
     }
 
     // Single-step entry point retained for callers using node storage and a prepared full-dt kernel.
@@ -1151,41 +1155,37 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     protected void doIntegrateInPlace(int nodeIdx, double dt, boolean lowRes) {
         integrateStep((lowRes ? esDsLo : esDsHi)[nodeIdx], (lowRes ? scratchLo : scratchHi)[nodeIdx],
                 (lowRes ? fftBufferEsDsLo : fftBufferEsDsHi)[nodeIdx], dt, lowRes, lowRes ? nativeLo : nativeHi,
-                fossilSamplingRate, lowRes ? fftFYLo : fftFYHi, ratesAt(nodeIdx));
+                fossilSamplingRate, lowRes ? fftFYLo : fftFYHi, ratesAt(nodeIdx), false);
     }
 
     // Strang splitting: reaction half-steps surround transport with the prepared full-dt kernel.
-    private void integrateStep(double[][] rows, double[][] scratch, double[][] transformed,
-            double dt, boolean lowRes, QuaSSENativeIntegrator owner, double samplingRate, double[] spectrum, Rates rates) {
+    private double integrateStep(double[][] rows, double[][] scratch, double[][] transformed,
+            double dt, boolean lowRes, QuaSSENativeIntegrator owner, double samplingRate, double[] spectrum,
+            Rates rates, boolean scaleD) {
         if (owner != null) {
-            integrateNativeSegment(rows, owner, dt, 1, lowRes, samplingRate, spectrum, rates);
-            return;
+            return integrateNativeSegment(rows, owner, dt, 1, lowRes, samplingRate, spectrum, rates, scaleD);
         }
-        propagateReaction(rows, scratch, dt / 2, lowRes, false, samplingRate, rates);
+        double logScale = propagateReaction(rows, scratch, dt / 2, lowRes, false, samplingRate, rates, scaleD);
         propagateXInPlace(rows, transformed, scratch, lowRes);
         // E and D are real. An imaginary FFT residual escapes the reaction's attenuation
         // and can leak back into a much smaller real likelihood at the next transform.
         for (double[] row : rows)
             for (int i = 1; i < row.length; i += 2) row[i] = 0;
-        propagateReaction(rows, scratch, dt / 2, lowRes, false, samplingRate, rates);
+        return logScale + propagateReaction(rows, scratch, dt / 2, lowRes, false, samplingRate, rates, scaleD);
     }
 
     @Override
     public void propagateTInPlace(double[][] esDsAtNode, double[][] scratchAtNode, double dt, boolean lowRes, boolean jtranforms) {
-        propagateReaction(esDsAtNode, scratchAtNode, dt, lowRes, jtranforms, fossilSamplingRate, global);
+        propagateReaction(esDsAtNode, scratchAtNode, dt, lowRes, jtranforms, fossilSamplingRate, global, false);
     }
 
     // Pass the rate explicitly so Q propagation cannot mutate the data-likelihood model.
-    private void propagateReaction(double[][] esDsAtNode, double[][] scratchAtNode, double dt,
-            boolean lowRes, boolean jtranforms, double samplingRate, Rates rates) {
+    private double propagateReaction(double[][] esDsAtNode, double[][] scratchAtNode, double dt,
+            boolean lowRes, boolean jtranforms, double samplingRate, Rates rates, boolean scaleD) {
         double[] birth = lowRes ? rates.birthLo : rates.birthHi;
         double[] death = lowRes ? rates.deathLo : rates.deathHi;
-        if (jtranforms)
-            SSEUtils.propagateEandDinTQuaSSEInPlace(esDsAtNode, scratchAtNode, birth, death,
-                    samplingRate, dt, birth.length, esDsAtNode.length - 1);
-        else
-            SSEUtils.propagateEandDinTQuaSSEInPlaceSSTJavaFftService(esDsAtNode, scratchAtNode, birth, death,
-                    samplingRate, dt, birth.length, esDsAtNode.length - 1);
+        return SSEUtils.propagateReaction(esDsAtNode, scratchAtNode, birth, death, samplingRate, dt,
+                birth.length, esDsAtNode.length - 1, jtranforms ? 1 : 2, scaleD);
     }
 
     // JTransforms version
