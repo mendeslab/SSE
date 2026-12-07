@@ -36,7 +36,12 @@ def read_rows(path, delimiter, required, allow_empty=False):
         headers = reader.fieldnames or []
         if len(headers) != len(set(headers)) or not set(required) <= set(headers):
             raise ValueError(f"{path}: expected unique columns including {', '.join(required)}")
-        rows = list(reader)
+        # A complete annotated tree occupies one field and can exceed the CSV reader's default limit.
+        previous_limit = csv.field_size_limit(max(csv.field_size_limit(), path.stat().st_size))
+        try:
+            rows = list(reader)
+        finally:
+            csv.field_size_limit(previous_limit)
     if (not rows and not allow_empty) or any(None in row or any(value is None for value in row.values()) for row in rows):
         raise ValueError(f"{path}: empty table or incomplete record")
     return rows
