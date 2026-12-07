@@ -28,7 +28,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
             "Integration implementation: java or native T/X segments (requires fftBackend=fftw).", "java");
     private QuaSSENativeIntegrator nativeLo, nativeHi;
     public final Input<Boolean> useThreadsInput = new Input<>("useThreads",
-            "Use native workers to integrate independent branches whose cached results need updating.", false);
+            "Use native workers to integrate independent branches whose cached results need updating.", true);
     public final Input<Integer> maxNrOfThreadsInput = new Input<>("threads",
             "Maximum branch workers; a nonpositive value uses the BEAST thread budget.", -1);
     private int branchWorkers;

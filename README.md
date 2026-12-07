@@ -142,13 +142,13 @@ The native integrator uses batched real FFTs for E and D throughout each fixed-r
 Java selects time steps and handles grids, tree operations, and normalization.
 Rebuild with `ant native` after updating the JNI interface.
 
-Add `useThreads="true"` to the native QuaSSE distribution and run BEAST with, for example,
-`-threads 4`. Independent branches can run concurrently on trees with living tips, terminal fossils,
+Native QuaSSE uses the BEAST thread budget by default. Run BEAST with `-threads 4` to use up to
+four workers. Independent branches can run concurrently on trees with living tips, terminal fossils,
 and sampled ancestors. A terminal fossil’s worker also computes its probability of leaving no later
 samples. The Gaussian tip observation model supports branch reuse across MCMC proposals.
 Custom observation links recompute branches on each evaluation.
-The optional XML attribute `threads` caps the workers for this likelihood within the BEAST thread
-budget. Branch threading defaults to off.
+In the QuaSSE XML, set `threads` to cap the workers for this likelihood or `useThreads="false"`
+to run its branches serially.
 
 Native builds default to release mode. Each mode selects its own directory and default flags:
 

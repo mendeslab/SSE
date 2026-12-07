@@ -2647,7 +2647,6 @@ public class QuaSSEDistributionTest {
         int previous = ProgramStatus.m_nThreads;
         try {
             ProgramStatus.m_nThreads = 4;
-            q.useThreadsInput.setValue(true, q);
             q.maxNrOfThreadsInput.setValue(2, q);
             q.initAndValidate();
         } finally {
