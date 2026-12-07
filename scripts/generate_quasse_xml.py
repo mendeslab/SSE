@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-r"""Fill a BEAST XML template from fossil-free PhyloJunction simulation outputs.
+r"""Fill a BEAST XML template from PhyloJunction simulation outputs.
 
 Requires DendroPy (available in the PhyloJunction Python environment). The template uses IDs
 observedTree, observations, mcmc, grid, likelihood and trace. observedTree contains a taxonset;
 observations is a keyed RealParameter. Other model elements are preserved.
 Input tables are <tree-variable>_reconstructed.tsv and <tree-variable>_traits.tsv;
-the tree column has the same variable name (default: tree).
+the tree column has the same variable name (default: tree). For a fossil study, select
+--samples all or living; sampled fossils are dated by <tree-variable>_fossils.tsv.
 
 Example, from SSE (numerical and chain settings here are only an execution example):
   ../PhyloJunction/.venv/bin/python scripts/generate_quasse_xml.py \
@@ -29,14 +30,14 @@ import dendropy
 
 
 # Read named columns without silently accepting duplicate headers or incomplete records.
-def read_rows(path, delimiter, required):
+def read_rows(path, delimiter, required, allow_empty=False):
     with path.open(newline="") as stream:
         reader = csv.DictReader(stream, delimiter=delimiter)
         headers = reader.fieldnames or []
         if len(headers) != len(set(headers)) or not set(required) <= set(headers):
             raise ValueError(f"{path}: expected unique columns including {', '.join(required)}")
         rows = list(reader)
-    if not rows or any(None in row or any(value is None for value in row.values()) for row in rows):
+    if (not rows and not allow_empty) or any(None in row or any(value is None for value in row.values()) for row in rows):
         raise ValueError(f"{path}: empty table or incomplete record")
     return rows
 
@@ -52,7 +53,8 @@ def replicate_id(row):
 
 
 # Validate the reconstructed tree and observations, and serialize the tree for BEAST.
-def validate_tree(newick, observations):
+def validate_tree(newick, observations, fossil_ages=None, samples="extant-only"):
+    fossil_ages = fossil_ages or {}
     tree = dendropy.Tree.get(data=newick, schema="newick", preserve_underscores=True)
     labels = [leaf.taxon.label for leaf in tree.leaf_node_iter() if leaf.taxon is not None]
     if len(labels) != len(list(tree.leaf_node_iter())) or len(labels) != len(set(labels)):
@@ -74,19 +76,33 @@ def validate_tree(newick, observations):
             distances[node] = distances[node.parent_node] + length
         if not node.is_leaf() and len(node.child_nodes()) != 2:
             raise ValueError("Reconstructed trees must be binary (or a single tip)")
-    heights = [distances[node] for node in tree.leaf_node_iter()]
-    # Floating-point summation during simulation can leave tiny differences between living tips.
-    if max(heights) - min(heights) > 1e-8:
-        raise ValueError("Fossil-free trees must be ultrametric within 1e-8 time units")
+    tips = {leaf.taxon.label: leaf for leaf in tree.leaf_node_iter()}
+    living = tips.keys() - fossil_ages.keys()
+    if not living:
+        raise ValueError("A living sample is required to locate the present")
+    height = max(distances[tips[label]] for label in living)
+    # Only living tips must be contemporaneous. A fossil age is measured back from that present.
+    for label, leaf in tips.items():
+        if abs(height - distances[leaf] - fossil_ages.get(label, 0.0)) > 1e-8:
+            raise ValueError(f"Tree age disagrees with the sampling record for {label}")
+    if samples == "living" and fossil_ages:
+        # Collapsing unary nodes adds their edge lengths. If the crown moves, its old stem
+        # belongs to the origin interval in BEAST; emitting it as a root edge counts it twice.
+        # Filtering also visits newly childless internal nodes of fossil-only subtrees.
+        living_tips = {tips[label] for label in living}
+        tree.filter_leaf_nodes(living_tips.__contains__, suppress_unifurcations=True)
+        tree.seed_node.edge_length = None
+        labels = [leaf.taxon.label for leaf in tree.leaf_node_iter()]
+        height = max(leaf.distance_from_root() for leaf in tree.leaf_node_iter())
     # Compatibility workaround until BEAST accepts DendroPy annotations after branch lengths:
     # omit metadata here; inference observations are supplied separately by the trait table.
     newick = tree.as_string(schema="newick", suppress_annotations=True, suppress_item_comments=True,
                             suppress_rooting=True).strip()
-    return labels, max(heights), newick
+    return labels, height, newick
 
 
 # Join observations and trees by replicate, reading scalar truth only for explicit fixed bindings.
-def read_datasets(directory, columns, tree_variable="tree"):
+def read_datasets(directory, columns, tree_variable="tree", samples="extant-only"):
     trees = read_rows(directory / f"{tree_variable}_reconstructed.tsv", "\t", ["@replicate", "@element", tree_variable])
     traits = read_rows(directory / f"{tree_variable}_traits.tsv", "\t",
                        ["@replicate", "@element", "node", "alive", "sampled", "observed_trait"])
@@ -95,7 +111,19 @@ def read_datasets(directory, columns, tree_variable="tree"):
         replicate = replicate_id(row)
         if replicate in datasets:
             raise ValueError(f"Duplicate tree for replicate {replicate}")
-        datasets[replicate] = {"newick": row[tree_variable], "observations": {}, "fixed": {}}
+        datasets[replicate] = {"newick": row[tree_variable], "observations": {}, "fixed": {}, "fossil_ages": {}}
+    fossil_path = directory / f"{tree_variable}_fossils.tsv"
+    if samples != "extant-only" and fossil_path.exists():
+        for row in read_rows(fossil_path, "\t", ["@replicate", "@element", "node", "age"], allow_empty=True):
+            replicate = replicate_id(row)
+            if replicate not in datasets:
+                raise ValueError(f"Fossil replicate {replicate} has no tree")
+            ages = datasets[replicate]["fossil_ages"]
+            age = float(row["age"])
+            # The XML TreeParser rounds ages below its threshold to the present.
+            if row["node"] in ages or not math.isfinite(age) or age <= 0 or (samples == "all" and age <= 1e-8):
+                raise ValueError(f"Replicate {replicate}: duplicate fossil or unresolved fossil age for {row['node']}")
+            ages[row["node"]] = age
     seen = set()
     for row in traits:
         replicate = replicate_id(row)
@@ -106,8 +134,10 @@ def read_datasets(directory, columns, tree_variable="tree"):
             raise ValueError(f"Replicate {replicate}: expected True/False alive and sampled flags")
         if row["sampled"] == "False":
             continue
-        if row["alive"] != "True":
+        if samples == "extant-only" and row["alive"] != "True":
             raise ValueError(f"Replicate {replicate}: fossil observations are not supported")
+        if (row["alive"] == "False") != (row["node"] in datasets[replicate]["fossil_ages"]):
+            raise ValueError(f"Replicate {replicate}: fossil table disagrees with sampled node {row['node']}")
         observations = datasets[replicate]["observations"]
         if row["node"] in observations:
             raise ValueError(f"Replicate {replicate}: duplicate sampled node {row['node']}")
@@ -133,8 +163,10 @@ def read_datasets(directory, columns, tree_variable="tree"):
             raise ValueError("Tree and scalar replicate sets differ")
     for replicate, dataset in datasets.items():
         try:
+            if not dataset["fossil_ages"].keys() <= dataset["observations"].keys():
+                raise ValueError("Fossil table contains an unobserved label")
             dataset["labels"], dataset["height"], dataset["newick"] = validate_tree(
-                dataset["newick"], dataset["observations"])
+                dataset["newick"], dataset["observations"], dataset["fossil_ages"], samples)
         except (ValueError, dendropy.utility.error.DataParseError) as error:
             raise ValueError(f"Replicate {replicate}: {error}") from error
     return datasets
@@ -222,7 +254,8 @@ def generate(args):
     if args.dt_max is not None and (not math.isfinite(args.dt_max) or args.dt_max <= 0):
         raise ValueError("dt-max must be finite and positive")
     template = ET.parse(args.template, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))).getroot()
-    datasets = read_datasets(args.simulation_dir, bindings.values(), args.tree_variable)
+    datasets = read_datasets(args.simulation_dir, bindings.values(), args.tree_variable,
+                             getattr(args, "samples", "extant-only"))
     outputs = {}
     for replicate, dataset in datasets.items():
         suffix = replicate.zfill(3) if replicate.isdecimal() else replicate
@@ -248,6 +281,8 @@ def main():
     parser.add_argument("output_dir", type=Path)
     parser.add_argument("--tree-variable", default="tree",
                         help="tree variable naming the input tables and tree column (default: tree)")
+    parser.add_argument("--samples", choices=("extant-only", "living", "all"), default="extant-only",
+                        help="require fossil-free input (default), prune fossils, or retain all samples")
     parser.add_argument("--bind", action="append", default=[], metavar="XML_ID=COLUMN")
     parser.add_argument("--chain-length", type=int, required=True)
     parser.add_argument("--log-every", type=int, required=True)

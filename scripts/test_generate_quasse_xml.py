@@ -21,7 +21,7 @@ class ConverterTest(unittest.TestCase):
             simulation_dir=self.directory, output_dir=self.directory / "xml",
             template=Path(__file__).resolve().parents[1] / "examples/QuaSSE_constant_origin_template.xml",
             tree_variable="trees", bind=["origin=origin_age", "observationSD=observation_sd"], chain_length=3, log_every=1,
-            bins=4096, dt_max=.01, fft_backend="sst", integration_backend="java")
+            bins=4096, dt_max=.01, fft_backend="sst", integration_backend="java", samples="extant-only")
         self.write("trees_reconstructed.tsv", ["@replicate", "@element", "trees"],
                    [["8", "", "(a:1[&trait=99,observed_trait=.1],b:1[&trait=99,observed_trait=.4]);"],
                     ["2", "", "single[&trait=99,observed_trait=-.2];"]])
@@ -66,6 +66,30 @@ class ConverterTest(unittest.TestCase):
         self.assertEqual("single;", converter.index_xml(singleton)["observedTree"].get("newick"))
         with self.assertRaisesRegex(ValueError, "existing output"):
             converter.generate(self.args)
+
+    # A stem ancestor and a terminal fossil move the living crown when pruned. A valid BEAST
+    # XML alone cannot establish that the two analyses kept the same living tree and measurements.
+    def test_fossil_sample_selection(self):
+        columns = ["@replicate", "@element", "node", "age"]
+        self.write("trees_fossils.tsv", columns, [])
+        self.assertEqual(converter.read_datasets(self.directory, [], "trees"),
+                         converter.read_datasets(self.directory, [], "trees", "all"))
+        tree = "(S:0,((F:0.5,G:0.25):0.5,(a:1,b:1):1):1);"
+        self.write("trees_reconstructed.tsv", ["@replicate", "@element", "trees"], [["8", "", tree]])
+        self.write("trees_traits.tsv", ["@replicate", "@element", "node", "alive", "sampled", "observed_trait"],
+                   [["8", "", n, str(n in ("a", "b")), "True", y] for n, y in zip("SFGab", ["3", "2", "4", ".1", ".4"])])
+        self.write("trees_fossils.tsv", columns, [["8", "", "S", "3"], ["8", "", "G", "1.25"], ["8", "", "F", "1"]])
+        all_samples = converter.read_datasets(self.directory, [], "trees", "all")["8"]
+        self.assertEqual("(S:0.0,((F:0.5,G:0.25):0.5,(a:1.0,b:1.0):1.0):1.0);", all_samples["newick"])
+        self.assertEqual(3, all_samples["height"])
+        self.assertEqual([3, 2, 4, .1, .4], [all_samples["observations"][n] for n in all_samples["labels"]])
+        living = converter.read_datasets(self.directory, [], "trees", "living")["8"]
+        self.assertEqual("(a:1.0,b:1.0);", living["newick"])
+        self.assertEqual(1, living["height"])
+        self.assertEqual(["a", "b"], living["labels"])
+        self.write("trees_fossils.tsv", columns, [["8", "", "S", "3"], ["8", "", "G", "1.25"], ["8", "", "F", "2"]])
+        with self.assertRaisesRegex(ValueError, "age disagrees"):
+            converter.read_datasets(self.directory, [], "trees", "living")
 
     # Invalid mappings must fail before any XMLs are written, including attempts to bind truth
     # into estimated parameters. No likelihood test can detect these data-selection errors.
