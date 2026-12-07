@@ -12,7 +12,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 import java.util.function.IntConsumer;
 
-/** Schedules ordinary branches bottom-up. The caller finishes the root after run returns. */
+/** Schedules every tree event bottom-up, including the root. */
 final class QuaSSEBranchTraversal implements AutoCloseable {
     private final ThreadPoolExecutor executor;
     private final int workers;
@@ -32,10 +32,16 @@ final class QuaSSEBranchTraversal implements AutoCloseable {
         executor.allowCoreThreadTimeOut(true);
     }
 
-    // Visit children in completion order, preserving tree order for the actual merge. A hit
-    // (prepare returns null) counts as a finished child. A recomputed child also marks the parent
+    // An observation on a zero-length ancestor edge can change without needing a worker.
+    record Prepared(boolean changed, IntConsumer work) {
+        static final Prepared HIT = new Prepared(false, null);
+        static final Prepared DONE = new Prepared(true, null);
+    }
+
+    // Visit children in completion order, preserving tree order for the actual merge. A cache hit
+    // counts as a finished child. A recomputed child also marks the parent
     // for integration. The caller owns the queue and leases each worker its slot until get().
-    void run(Tree tree, BiFunction<Node, Boolean, IntConsumer> prepare) {
+    void run(Tree tree, BiFunction<Node, Boolean, Prepared> prepare) {
         var ready = new ArrayDeque<>(tree.getExternalNodes());
         var free = new ArrayDeque<Integer>(workers);
         for (int i = 0; i < workers; i++) free.add(i);
@@ -51,16 +57,17 @@ final class QuaSSEBranchTraversal implements AutoCloseable {
                 boolean changed;
                 if (!ready.isEmpty() && !free.isEmpty()) {
                     node = ready.remove();
-                    IntConsumer integrate = prepare.apply(node, childChanged[node.getNr()]);
-                    changed = integrate != null;
-                    if (changed && completed != null) {
+                    Prepared result = prepare.apply(node, childChanged[node.getNr()]);
+                    changed = result.changed();
+                    IntConsumer integrate = result.work();
+                    if (integrate != null && completed != null) {
                         int slot = free.remove();
                         active[slot] = node;
                         completed.submit(() -> integrate.accept(slot), slot);
                         pending++;
                         continue;
                     }
-                    if (changed) integrate.accept(0);
+                    if (integrate != null) integrate.accept(0);
                 } else {
                     // The ready queue is empty or all slots are occupied. In either case
                     // at least one task is outstanding, since the loop ends when both are empty.
@@ -72,10 +79,10 @@ final class QuaSSEBranchTraversal implements AutoCloseable {
                     free.add(slot);
                 }
                 Node parent = node.getParent();
-                if (!parent.isRoot()) {
+                if (parent != null) {
                     int i = parent.getNr();
                     childChanged[i] |= changed;
-                    if (++childrenDone[i] == 2) ready.add(parent);
+                    if (++childrenDone[i] == parent.getChildCount()) ready.add(parent);
                 }
             }
         } catch (InterruptedException e) {

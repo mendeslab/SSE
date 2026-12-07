@@ -78,15 +78,6 @@ public class MoSSEDistribution extends QuaSSEDistribution {
         doMoSSEIntegrateInPlace(aNode.getNr(), esDsHi[0], fftBufferEsDsHi[0], scratch, 0.0, true, dtMax, true);
     }
 
-    @Override
-    protected void processInternalNode(Node aNode, boolean forceRecalcKernel, boolean jtransforms) {
-    }
-
-    @Override
-    protected void startRecursionAtRootNode(Node rootNode, boolean forceRecalcKernel, boolean jtransforms) {
-
-    }
-
     /*
      * Because we're dealing with transition probability matrix implementations,
      * we need start times, and need to deal with the first dt in a different way.

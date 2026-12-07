@@ -54,7 +54,7 @@ public abstract class QuaSSEProcess extends Distribution implements AutoCloseabl
     protected String rootPriorType;
 
     // state for dimensioning things and setting up resolution of integration
-    protected boolean got2LowRes; // if the pruning got to do low-resolution integrated (set in startRecursionAtRootNode())
+    protected boolean got2LowRes; // if the pruning got to do low-resolution integrated
     protected boolean providedPriorAtRoot = false;
     protected boolean dynamicallyAdjustDt;
     protected double dtMax, tc;
@@ -311,16 +311,6 @@ public abstract class QuaSSEProcess extends Distribution implements AutoCloseabl
      *
      */
     protected abstract void mergeChildrenNodes(Node aNode, boolean jtransforms);
-
-    /*
-     *
-     */
-    protected abstract void processInternalNode(Node aNode, boolean forceRecalcKernel, boolean jtransforms);
-
-    /*
-     *
-     */
-    protected abstract void startRecursionAtRootNode(Node rootNode, boolean forceRecalcKernel, boolean jtransforms);
 
     /*
      * Does integration in time and character space in place

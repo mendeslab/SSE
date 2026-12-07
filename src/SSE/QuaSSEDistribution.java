@@ -16,7 +16,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.LinkedHashSet;
 import java.util.Random;
-import java.util.function.IntConsumer;
+import SSE.QuaSSEBranchTraversal.Prepared;
 import beast.base.inference.distribution.ParametricDistribution;
 import beast.base.inference.distribution.Uniform;
 import beast.base.inference.distribution.LogNormalDistributionModel;
@@ -26,7 +26,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
 
     public final Input<String> integrationBackendInput = new Input<>("integrationBackend",
             "Integration implementation: java or native T/X segments (requires fftBackend=fftw).", "java");
-    private QuaSSENativeIntegrator nativeLo, nativeHi, nativeELo, nativeEHi;
+    private QuaSSENativeIntegrator nativeLo, nativeHi;
     public final Input<Boolean> useThreadsInput = new Input<>("useThreads",
             "Use native workers to integrate independent branches whose cached results need updating.", false);
     public final Input<Integer> maxNrOfThreadsInput = new Input<>("threads",
@@ -39,6 +39,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     private static final class Workspace implements AutoCloseable {
         final QuaSSENativeIntegrator lo, hi;
         final double[] spectrumLo, spectrumHi;
+        ProbabilityWorkspace probability;
 
         // Allocate both owners together. Native real transforms are prepared on their first use.
         Workspace(int nLo, int nHi, int dims) {
@@ -55,6 +56,7 @@ public class QuaSSEDistribution extends QuaSSEProcess {
 
         @Override
         public void close() {
+            if (probability != null) probability.close();
             lo.close();
             hi.close();
         }
@@ -77,8 +79,33 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     // Rebuilt at every endpoint evaluation, including after rejected MCMC proposals.
     private double startTraitLogScale, startTraitLeftMass, startTraitRightMass;
     private boolean hasFossils, hasTerminalFossils, hasBifurcations;
-    // One reusable probability workspace per resolution: terminal-fossil E, then living-sample Q.
-    private double[][] fossilELo, fossilEHi, scratchELo, scratchEHi, fftBufferELo, fftBufferEHi;
+    // Serial E solves and root conditioning share this workspace after worker tasks have drained.
+    private ProbabilityWorkspace serialProbability;
+
+    private final class ProbabilityWorkspace implements AutoCloseable {
+        final double[][] eLo = new double[1][2 * nXbinsLo], eHi = new double[1][2 * nXbinsHi];
+        final double[][] scratchLo = new double[1][2 * nXbinsLo], scratchHi = new double[1][2 * nXbinsHi];
+        final double[][] bufferLo = new double[1][2 * nXbinsLo], bufferHi = new double[1][2 * nXbinsHi];
+        final QuaSSENativeIntegrator lo, hi;
+
+        // The native batch size is fixed at construction. E alone needs a one-row transform.
+        ProbabilityWorkspace() {
+            lo = nativeLo == null ? null : new QuaSSENativeIntegrator(nXbinsLo, 1);
+            try {
+                hi = nativeHi == null ? null : new QuaSSENativeIntegrator(nXbinsHi, 1);
+            } catch (RuntimeException | Error failure) {
+                if (lo != null) lo.close();
+                throw failure;
+            }
+        }
+
+        @Override
+        public void close() {
+            if (lo != null) lo.close();
+            if (hi != null) hi.close();
+        }
+    }
+
     public final Input<RealParameter> driftInput = new Input<>("drift", "Trait drift for an automatic grid.");
     public final Input<Function> diffusionInput = new Input<>("diffusion", "Diffusion variance rate for an automatic grid.");
     private QuaSSEGrid automaticGrid;
@@ -141,10 +168,10 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     protected double[][][] scratchLo, scratchHi;
     private double[] logNormalizationFactors;
 
-    // A key describes the ordinary branch ending at its parent's age. The child visit results
+    // A key describes the branch ending at its parent's age. The child visit results
     // additionally certify that both inputs to this merge still represent the same subtrees.
     private record Branch(int parent, int left, int right, double start, double end,
-                          String taxon, Double observation, boolean focal) {}
+                          String taxon, Double observation, boolean focal, boolean directAncestor) {}
 
     // Compare numerical inputs: a shared link can be clean after another consumer refreshes it,
     // and a restored grid can have equal coordinates under a different revision number.
@@ -461,10 +488,16 @@ public class QuaSSEDistribution extends QuaSSEProcess {
         closeWorkers();
         if (nativeLo != null) nativeLo.close();
         if (nativeHi != null) nativeHi.close();
-        if (nativeELo != null) nativeELo.close();
-        if (nativeEHi != null) nativeEHi.close();
-        nativeLo = nativeHi = nativeELo = nativeEHi = null;
-        fossilELo = fossilEHi = scratchELo = scratchEHi = fftBufferELo = fftBufferEHi = null;
+        if (serialProbability != null) serialProbability.close();
+        serialProbability = null;
+        nativeLo = nativeHi = null;
+        // BEAST may retain the closed calculation node. Release the per-node grids and cached
+        // proposal rows here as well as the native plans; initAndValidate allocates them anew.
+        esDsLo = esDsHi = scratchLo = scratchHi = fftBufferEsDsLo = fftBufferEsDsHi = null;
+        spareLo = spareHi = null;
+        branches = null;
+        model = focalModel = null;
+        releaseSnapshot();
         super.close();
     }
 
@@ -580,92 +613,53 @@ public class QuaSSEDistribution extends QuaSSEProcess {
                     + " grid; check observation SD and trait spacing.");
     }
 
-    // Initialize actual sample events after support checks, keeping scalar factors in log space.
-    // Virtual leaves store only g; their ψ factor and continuing D are handled at the parent event.
-    private void initializeSampleEvents() {
-        for (Node tip : tree.getExternalNodes()) {
-            if (tip.isDirectAncestor()) continue;
-            int nodeIdx = tip.getNr();
-            if (tip.getHeight() == 0) {
-                logNormalizationFactors[nodeIdx] = Math.log(presentSamplingProbability);
-                continue;
-            }
-            // E is independent of the observed subtree. Restart at the present for every fossil,
-            // using the same steps and transport as pruning, but without likelihood normalization.
-            boolean lowRes = tip.getHeight() >= tc;
-            double[] e = probabilityAtAge(tip.getHeight(), fossilSamplingRate, ratesAt(nodeIdx));
-            double[][] rows = (lowRes ? esDsLo : esDsHi)[nodeIdx];
-            System.arraycopy(e, 0, rows[0], 0, e.length);
-            // A terminal non-removing fossil contributes ψ g E: its continuation is unobserved.
-            for (int i = 0; i < (lowRes ? nUsefulXbinsLo : nUsefulXbinsHi); ++i)
-                rows[1][2 * i] *= e[2 * i];
-            logNormalizationFactors[nodeIdx] = Math.log(fossilSamplingRate);
-        }
-    }
-
-    // A dated-tip proposal can introduce the first fossil after initialization.
-    private void ensureProbabilityWorkspace() {
-        if (fossilELo != null) return;
-        // Publish the workspace only after both resolutions have been allocated.
-        double[][] eLo = new double[1][2 * nXbinsLo];
-        double[][] eHi = new double[1][2 * nXbinsHi];
-        double[][] scratchLo = new double[1][2 * nXbinsLo];
-        double[][] scratchHi = new double[1][2 * nXbinsHi];
-        double[][] bufferLo = new double[1][2 * nXbinsLo];
-        double[][] bufferHi = new double[1][2 * nXbinsHi];
-        if (nativeLo != null) {
-            QuaSSENativeIntegrator lo = new QuaSSENativeIntegrator(nXbinsLo, 1);
-            try {
-                nativeEHi = new QuaSSENativeIntegrator(nXbinsHi, 1);
-            } catch (RuntimeException | Error failure) {
-                lo.close();
-                throw failure;
-            }
-            nativeELo = lo;
-        }
-        scratchELo = scratchLo;
-        scratchEHi = scratchHi;
-        fftBufferELo = bufferLo;
-        fftBufferEHi = bufferHi;
-        fossilEHi = eHi;
-        fossilELo = eLo;
+    // A terminal fossil contributes ψ g E because the continuing lineage left no later samples.
+    private void prepareTerminalFossil(Node tip, Workspace worker) {
+        int i = tip.getNr();
+        boolean low = tip.getHeight() >= tc;
+        double[] e = probabilityAtAge(tip.getHeight(), fossilSamplingRate, ratesAt(i), worker);
+        double[][] rows = (low ? esDsLo : esDsHi)[i];
+        System.arraycopy(e, 0, rows[0], 0, e.length);
+        for (int j = 0; j < (low ? nUsefulXbinsLo : nUsefulXbinsHi); j++) rows[1][2 * j] *= e[2 * j];
+        logNormalizationFactors[i] = Math.log(fossilSamplingRate);
     }
 
     // E and Q share the same equation: Q uses zero sampling rate because fossils do not remove
     // lineages. Restart from 1-rho; transfer at tc before evaluating an endpoint exactly at tc.
-    private double[] probabilityAtAge(double age, double samplingRate, Rates rates) {
-        ensureProbabilityWorkspace();
-        Arrays.fill(fossilELo[0], 0);
-        Arrays.fill(fossilEHi[0], 0);
+    private double[] probabilityAtAge(double age, double samplingRate, Rates rates, Workspace worker) {
+        ProbabilityWorkspace p;
+        if (worker == null) {
+            if (serialProbability == null) serialProbability = new ProbabilityWorkspace();
+            p = serialProbability;
+        } else {
+            if (worker.probability == null) worker.probability = new ProbabilityWorkspace();
+            p = worker.probability;
+        }
+        Arrays.fill(p.eLo[0], 0);
+        Arrays.fill(p.eHi[0], 0);
         boolean lowRes = age >= tc;
-        double[][] initial = tc == 0 ? fossilELo : fossilEHi;
+        double[][] initial = tc == 0 ? p.eLo : p.eHi;
         int useful = tc == 0 ? nUsefulXbinsLo : nUsefulXbinsHi;
         for (int i = 0; i < useful; ++i) initial[0][2 * i] = 1 - presentSamplingProbability;
         if (tc > 0) {
-            integrateSegment(fossilEHi, scratchEHi, fftBufferEHi, Math.min(age, tc),
-                    true, dtMax, false, false, nativeEHi, samplingRate, null, rates);
+            integrateSegment(p.eHi, p.scratchHi, p.bufferHi, Math.min(age, tc),
+                    true, dtMax, false, false, p.hi, samplingRate, worker == null ? null : worker.spectrumHi, rates);
             if (lowRes)
-                SSEUtils.hiToLoTransferInPlace(fossilEHi[0], fossilELo[0], hiLoIdxs4Transfer, false);
+                SSEUtils.hiToLoTransferInPlace(p.eHi[0], p.eLo[0], hiLoIdxs4Transfer, false);
         }
         if (lowRes)
-            integrateSegment(fossilELo, scratchELo, fftBufferELo, age - tc,
-                    true, dtMax, true, false, nativeELo, samplingRate, null, rates);
-        return (lowRes ? fossilELo : fossilEHi)[0];
+            integrateSegment(p.eLo, p.scratchLo, p.bufferLo, age - tc,
+                    true, dtMax, true, false, p.lo, samplingRate, worker == null ? null : worker.spectrumLo, rates);
+        return (lowRes ? p.eLo : p.eHi)[0];
     }
 
-    @Override
-    protected void startRecursionAtRootNode(Node rootNode, boolean forceRecalcKernel, boolean jtransforms) {
-        processInternalNode(rootNode, forceRecalcKernel, jtransforms);
-        finishRoot(rootNode, forceRecalcKernel, jtransforms);
-    }
-
-    // Continue from the freshly merged root through the optional stem, then prepare root weights.
-    private void finishRoot(Node rootNode, boolean forceRecalcKernel, boolean jtransforms) {
+    // Continue from the root event through the optional stem, then prepare root weights.
+    private void finishRoot(Node rootNode) {
         int rootIdx = rootNode.getNr();
         double rootHeight = conditionOnRoot ? rootNode.getHeight() : startingAge;
         // A zero-length stem is exactly the identity; it adds no event or normalization.
         if (!conditionOnRoot && startingAge > rootNode.getHeight())
-            processInterval(rootIdx, rootNode.getHeight(), startingAge, forceRecalcKernel, jtransforms, null);
+            processInterval(rootIdx, rootNode.getHeight(), startingAge, false, false, null);
 
         // we're done pruning, let's deal with the prior probs at root now
         double[][] esDsAtRoot;
@@ -692,13 +686,13 @@ public class QuaSSEDistribution extends QuaSSEProcess {
             populateStartTraitWeights(got2LowRes ? xLo : xHi, dxAtRightRes);
         else if (conditionOnRoot)
             populatePriorProbAtRoot(esDsAtRoot[1], dxAtRightRes, nXBinsRightRes, nUsefulXBinsRightRes,
-                    rootPriorType, jtransforms);
+                    rootPriorType, false);
         else {
             // Origin weights are densities on useful bins. Common scaling of D cancels in
             // Observed weights; these are comparison weights, not a data-independent prior.
             double sum = 0;
             for (int i = 0; i < nUsefulXBinsRightRes; ++i) {
-                priorProbsAtRoot[i] = rootPriorType.equals(FLAT) ? 1 : esDsAtRoot[1][jtransforms ? i : 2 * i];
+                priorProbsAtRoot[i] = rootPriorType.equals(FLAT) ? 1 : esDsAtRoot[1][2 * i];
                 sum += priorProbsAtRoot[i];
             }
             if (!(sum > 0) || !Double.isFinite(sum))
@@ -759,43 +753,18 @@ public class QuaSSEDistribution extends QuaSSEProcess {
         return high + Math.log1p(Math.exp(Math.min(a, b) - high));
     }
 
-    @Override
-    protected void processInternalNode(Node aNode, boolean forceRecalcKernel, boolean jtransforms) {
-
-        // debugging
-        // System.out.println("\nDoing node " + aNode.getID());
-
-        // recur if internal node or sampled ancestor
-        if (!aNode.isLeaf()) {
-            if (aNode.isFake()) {
-                Node continuing = aNode.getNonDirectAncestorChild();
-                processInternalNode(continuing, forceRecalcKernel, jtransforms);
-                double[][][] rows = aNode.getHeight() >= tc ? esDsLo : esDsHi;
-                int useful = aNode.getHeight() >= tc ? nUsefulXbinsLo : nUsefulXbinsHi;
-                double[][] parent = rows[aNode.getNr()], child = rows[continuing.getNr()];
-                double[] observation = rows[aNode.getDirectAncestorChild().getNr()][1];
-                // An ancestor contributes ψ g Dcontinuing, with no λ or extra E factor.
-                // Copy E unchanged; the virtual leaf has no branch calculation or likelihood scale.
-                for (int i = 0; i < useful; ++i) {
-                    int j = jtransforms ? i : 2 * i;
-                    parent[0][j] = child[0][j];
-                    parent[1][j] = child[1][j] * observation[j];
-                }
-                logNormalizationFactors[aNode.getNr()] += Math.log(fossilSamplingRate);
-            } else {
-                for (Node childNode: aNode.getChildren()) {
-                    processInternalNode(childNode, forceRecalcKernel, jtransforms); // recur
-                }
-
-                // after recursion, prepare initial conditions for integrating this node
-                mergeChildrenNodes(aNode, jtransforms);
-            }
+    // A sampled ancestor continues the child's E and contributes ψ g D, without a birth factor.
+    private void prepareSampledAncestor(Node node) {
+        boolean low = node.getHeight() >= tc;
+        double[][][] rows = low ? esDsLo : esDsHi;
+        double[][] parent = rows[node.getNr()], child = rows[node.getNonDirectAncestorChild().getNr()];
+        double[] observation = rows[node.getDirectAncestorChild().getNr()][1];
+        for (int i = 0; i < (low ? nUsefulXbinsLo : nUsefulXbinsHi); i++) {
+            int j = 2 * i;
+            parent[0][j] = child[0][j];
+            parent[1][j] = child[1][j] * observation[j];
         }
-
-        // unless we're at the root, now we integrate this branch
-        if (!aNode.isRoot())
-            processInterval(aNode.getNr(), aNode.getHeight(), aNode.getParent().getHeight(),
-                    forceRecalcKernel, jtransforms, null);
+        logNormalizationFactors[node.getNr()] = Math.log(fossilSamplingRate);
     }
 
     // Propagate one node row backwards over an age interval, retaining the existing resolution
@@ -1318,14 +1287,14 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     // Root mode retains the starting birth-density factor; origin mode has no event at its start.
     private double conditionedLogP(double[][] rows, double scales, double[] birthRates,
             double dx, boolean jtransforms) {
-        double[] failure = conditionOnRhoSampling ? probabilityAtAge(startingAge, 0, global) : rows[0];
+        double[] failure = conditionOnRhoSampling ? probabilityAtAge(startingAge, 0, global, null) : rows[0];
         double[] otherFailure = failure;
         // Given the shared trait, daughter successes are independent in their respective regimes.
         // The merged E is global. Q reuses a single workspace, so save global Q before evaluating focal Q.
         if (conditionOnRoot && focalStem != null && focalStem.getParent().isRoot()) {
             if (conditionOnRhoSampling) {
                 failure = failure.clone();
-                otherFailure = probabilityAtAge(startingAge, 0, focal);
+                otherFailure = probabilityAtAge(startingAge, 0, focal, null);
             } else if (conditionOnSampling) {
                 otherFailure = (got2LowRes ? esDsLo : esDsHi)[focalStem.getNr()][0];
             }
@@ -1414,24 +1383,14 @@ public class QuaSSEDistribution extends QuaSSEProcess {
         
         q2d.refreshParams();
         try {
-            if (!hasFossils && !rootNode.isLeaf()
-                    // Custom observation subclasses can depend on inputs absent from the cache key.
-                    && (q2d.getClass() == GaussianTipObservationModel.class
-                    || q2d.getClass() == NormalCenteredAtObservedLinkFn.class)) {
-                GaussianTipObservationModel normal = (GaussianTipObservationModel) q2d;
-                double sd = normal.sdNormalQuTrValueInput.get().getArrayValue();
-                refreshBranchModels(sd);
-                if (traversal == null) initializeTraversal();
-                traversal.run(tree, (node, childChanged) -> prepareBranch(node, normal, childChanged));
-                prepareWrite(rootIdx);
-                mergeChildrenNodes(rootNode, false);
-                finishRoot(rootNode, false, false);
-            } else {
-                for (int i = 0; i < branches.length; i++) prepareWrite(i);
-                populateTipsEsDs(nDimensions, nXbinsHi, true, false);
-                initializeSampleEvents();
-                startRecursionAtRootNode(rootNode, false, false);
-            }
+            // Custom observation links may have inputs outside the cache key. Their densities
+            // are evaluated on the calling thread and their branch results are always rebuilt.
+            GaussianTipObservationModel normal = (q2d.getClass() == GaussianTipObservationModel.class
+                    || q2d.getClass() == NormalCenteredAtObservedLinkFn.class) ? (GaussianTipObservationModel) q2d : null;
+            if (normal != null) refreshBranchModels(normal.sdNormalQuTrValueInput.get().getArrayValue());
+            if (traversal == null) initializeTraversal();
+            traversal.run(tree, (node, childChanged) -> prepareBranch(node, normal, childChanged));
+            finishRoot(rootNode);
         } catch (RuntimeException | Error failure) {
             // A completed child may already have replaced its rows while an ancestor still
             // has its old key. Force a full visit on retry; store/restore protects accepted keys.
@@ -1498,40 +1457,47 @@ public class QuaSSEDistribution extends QuaSSEProcess {
     }
 
     // The caller protects accepted rows before dispatch. A hit leaves both rows and scale intact.
-    private IntConsumer prepareBranch(Node node, GaussianTipObservationModel normal, boolean childChanged) {
+    private Prepared prepareBranch(Node node, GaussianTipObservationModel normal, boolean childChanged) {
         int i = node.getNr();
-        Branch key = branchKey(node, normal);
-        // BEAST dirties the tree and its nodes for a full posterior check. A fixed tree can
-        // retain node flags from parsing. Ignore those, and flags already handled in this proposal.
+        // The stem can update the root rows in place. Rebuild the root event on every visit.
+        Branch key = normal == null || node.isRoot() ? null : branchKey(node, normal);
         boolean dirty = tree.somethingIsDirty() && node.isDirty() != Tree.IS_CLEAN
                 && (storedBranches == null || branches[i] == storedBranches[i]);
-        if (!childChanged && !dirty && key.equals(branches[i])) return null;
-        prepareEndpoint(node);
-        // Publish the key only after this endpoint has been integrated successfully.
-        return slot -> {
-            processInterval(i, key.start(), key.end(), false, false, workspaces == null ? null : workspaces[slot]);
+        if (key != null && !childChanged && !dirty && key.equals(branches[i])) return Prepared.HIT;
+
+        prepareWrite(i);
+        if (node.isLeaf()) {
+            populateTip(node, nDimensions, true, false);
+            if (node.isDirectAncestor()) {
+                branches[i] = key;
+                return Prepared.DONE;
+            }
+            if (node.getHeight() == 0) logNormalizationFactors[i] = Math.log(presentSamplingProbability);
+        } else if (node.isFake()) {
+            prepareSampledAncestor(node);
+        } else {
+            mergeChildrenNodes(node, false);
+        }
+        if (node.isRoot()) return Prepared.DONE;
+
+        // One slot owns the E solve and the outgoing branch until both are complete. Parents
+        // may read this endpoint only after the scheduler receives successful completion.
+        return new Prepared(true, slot -> {
+            Workspace worker = workspaces == null ? null : workspaces[slot];
+            if (node.isLeaf() && node.getHeight() > 0) prepareTerminalFossil(node, worker);
+            processInterval(i, node.getHeight(), node.getParent().getHeight(), false, false, worker);
             branches[i] = key;
-        };
+        });
     }
 
-    // Record endpoint geometry, child order and the observation used by the branch cache.
+    // Geometry and ordered children identify the event at an internal node. A virtual tip
+    // stores g alone, and changing its role also propagates a changed child to its parent.
     private Branch branchKey(Node node, GaussianTipObservationModel normal) {
         boolean tip = node.isLeaf();
         return new Branch(node.getParent().getNr(), tip ? -1 : node.getLeft().getNr(),
                 tip ? -1 : node.getRight().getNr(), node.getHeight(), node.getParent().getHeight(),
-                tip ? node.getID() : null, tip ? normal.observationFor(node.getID()) : null, ratesAt(node.getNr()) == focal);
-    }
-
-    // Start an ordinary branch from its tip density or its two completed child rows.
-    private void prepareEndpoint(Node node) {
-        int i = node.getNr();
-        prepareWrite(i);
-        if (node.isLeaf()) {
-            populateTip(node, nDimensions, true, false);
-            logNormalizationFactors[i] = Math.log(presentSamplingProbability);
-        } else {
-            mergeChildrenNodes(node, false);
-        }
+                tip ? node.getID() : null, tip ? normal.observationFor(node.getID()) : null,
+                ratesAt(node.getNr()) == focal, node.isDirectAncestor());
     }
 
     // Reconcile the live grid with current parameters, including clean values restored after rejection.

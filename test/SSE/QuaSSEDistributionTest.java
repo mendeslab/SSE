@@ -2798,6 +2798,81 @@ public class QuaSSEDistributionTest {
         }
     }
 
+    // A virtual fossil tip carries only its observation; a terminal tip also carries E and a
+    // branch scale. Reusing or restoring the wrong representation can corrupt a finite likelihood.
+    @Test
+    public void testFossilBranchReuseAndRollback() {
+        String ancestor = "(A:2,(F:0.5,(S:0,B:0.75):0.25):1);";
+        String terminal = ancestor.replace("S:0,", "S:0.25,");
+        CountedBranches q = configure(new CountedBranches());
+        fossilDistribution(q, ancestor, .25, true, 256, .02, .025, 5, 2);
+        initBranchWorkers(q);
+        Tree tree = q.treeInput.get();
+        // TreeParser numbers the live tips after creating its stored tree when no taxon set is given.
+        tree.initArrays();
+        RealParameter traits = ((GaussianTipObservationModel) q.q2dInput.get()).quTraitsInput.get();
+        RealParameter psi = q.fossilSamplingRateInput.get();
+        State state = new State();
+        state.initByName("stateNode", tree, "stateNode", traits, "stateNode", psi);
+        state.initialise();
+        state.setPosterior(q);
+        double original = state.robustlyCalcPosterior(q);
+        Node fork = tree.getRoot().getRight(), event = fork.getRight();
+
+        state.store(0);
+        traits.setValue(traits.getKeysList().indexOf("S"), .1);
+        state.storeCalculationNodes();
+        state.checkCalculationNodesDirtiness();
+        q.integrated.clear();
+        double edited = q.calculateLogP();
+        Assert.assertNotEquals(original, edited, 1e-8);
+        Assert.assertEquals(Set.of(event.getNr(), fork.getNr()), q.integrated);
+        state.restore();
+        state.restoreCalculationNodes();
+        state.setEverythingDirty(false);
+        q.integrated.clear();
+        Assert.assertEquals("restored ancestor", original, q.calculateLogP(), 1e-12);
+        Assert.assertTrue(q.integrated.isEmpty());
+
+        double expected = evaluate(fossilDistribution(terminal, .25, true, 256, .02, .025, 5, 2));
+        // Reject the transition once, then accept it. Fetch the live node after every restore.
+        for (boolean accept : new boolean[]{false, true}) {
+            state.store(1);
+            tree.getRoot().getRight().getRight().getDirectAncestorChild().setHeight(.5);
+            state.storeCalculationNodes();
+            state.checkCalculationNodesDirtiness();
+            Assert.assertEquals("terminal fossil proposal", expected, q.calculateLogP(), 1e-12);
+            if (accept) state.acceptCalculationNodes();
+            else {
+                state.restore();
+                state.restoreCalculationNodes();
+            }
+            state.setEverythingDirty(false);
+            q.integrated.clear();
+            Assert.assertEquals("after accept or reject", accept ? expected : original, q.calculateLogP(), 1e-12);
+            Assert.assertTrue(q.integrated.isEmpty());
+        }
+
+        state.store(2);
+        psi.setValue(.09);
+        state.storeCalculationNodes();
+        state.checkCalculationNodesDirtiness();
+        q.failIntegration = true;
+        Assert.assertThrows(ArithmeticException.class, q::calculateLogP);
+        q.failIntegration = false;
+        double changedPsi = evaluate(fossilDistribution(terminal, .25, true, 256, .02, .025, 5, 2,
+                "fossilSamplingRate", new RealParameter(".09")));
+        q.integrated.clear();
+        Assert.assertEquals("second psi proposal", changedPsi, q.calculateLogP(), 1e-12);
+        Assert.assertEquals(tree.getNodeCount() - 1, q.integrated.size());
+        state.restore();
+        state.restoreCalculationNodes();
+        state.setEverythingDirty(false);
+        q.integrated.clear();
+        Assert.assertEquals("restored terminal", expected, q.calculateLogP(), 1e-12);
+        Assert.assertTrue(q.integrated.isEmpty());
+    }
+
     // An exchange between equal-height parents preserves every branch length but changes the
     // subtree products. Height proposals alone cannot catch this error in cached topology keys.
     @Test
@@ -2850,7 +2925,8 @@ public class QuaSSEDistributionTest {
                 }
             };
             var result = coordinator.submit(() -> traversal.run(tree,
-                    (node, childChanged) -> node == cachedTip ? null : integrate));
+                    (node, childChanged) -> node == cachedTip ? QuaSSEBranchTraversal.Prepared.HIT
+                            : new QuaSSEBranchTraversal.Prepared(true, integrate)));
             try {
                 Assert.assertTrue(throwing.await(5, TimeUnit.SECONDS));
                 Assert.assertThrows(TimeoutException.class,
@@ -3571,7 +3647,7 @@ public class QuaSSEDistributionTest {
             for (double tc : new double[]{0, .25, .5, 1.25}) {
                 QuaSSEDistribution distribution = fossilDistribution(trees[t], tc, false,
                         2048, 3.75 / 959, 1.0 / 64, Math.sqrt(80), 2);
-                if (t == 0 && tc == 0) initBranchWorkers(distribution);
+                if (tc == 0 || tc == .25) initBranchWorkers(distribution);
                 Tree tree = distribution.treeInput.get();
                 Assert.assertEquals(2, tree.getRoot().getHeight(), 0);
                 for (Node node : tree.getExternalNodes()) {
