@@ -1,0 +1,58 @@
+% Systematic Biology author files from https://academic.oup.com/sysbio/pages/General_Instructions
+% Compatibility workaround until sysbio runs the current LaTeX end-of-document hooks.
+% Without them natbib reads each citation twice and reports duplicate definitions.
+\let\LaTeXEndDocument\enddocument
+\documentclass{sysbio}
+\let\enddocument\LaTeXEndDocument
+\usepackage[colorlinks=true,urlcolor=blue,linkcolor=blue,citecolor=blue]{hyperref}
+% Reserve space for the running heads without shifting the text block.
+\addtolength{\headheight}{12pt}
+\addtolength{\topmargin}{-12pt}
+\raggedbottom
+
+\begin{document}
+
+\title{Bayesian inference under QuaSSE in BEAST 2}
+\author[1,\ast]{[Authors]}
+\address[1]{[Affiliations]}
+\corresp[*]{[Corresponding author and email]}
+\markboth{[Authors]}{Bayesian inference under QuaSSE}
+
+\abstract{[Abstract]}
+\keywords{[Keywords]}
+\maketitle
+
+\section{Introduction}
+
+We would like to know how and why rates of speciation and extinction change.
+\citet{FitzJohn2010} introduces a model where these rates are a deterministic function of a continuous character.
+The continuous character is random and follows a Brownian motion model.
+
+\section{Results}
+
+
+\subsection{Coverage study}
+
+\subsection{Example: FitzJohn}
+        
+\subsection{Example: Joint Inference from Sequences and Traits}
+
+
+\section{Discussion}
+
+There are a number of other models for how speciation and extinction rates change.
+BAMM places shifts on branches. Each new regime can have its own diversification dynamics through time~\citep{Rabosky2014}.
+ClaDS allows small changes in rates at speciation. Daughters can therefore start with different rates related to their parent's rate~\citep{Maliet2019}.
+Birth--death diffusion lets log rates evolve continuously along branches. At a split the daughters inherit the current rates~\citep{Quintero2024,QuinteroND}.
+HiSSE associates observed discrete states with hidden states and can represent diversification heterogeneity independent of the observed character~\citep{Beaulieu2016}. A continuously evolving hidden character offers an
+analogous comparison for quantitative traits.
+
+                
+\section{Materials and Methods}
+
+
+
+\bibliographystyle{sysbio}
+\bibliography{quasse1}
+
+\end{document}
