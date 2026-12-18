@@ -13,28 +13,55 @@
 \begin{document}
 
 \title{Bayesian inference under QuaSSE in BEAST 2}
-\author[1,\ast]{[Authors]}
-\address[1]{[Affiliations]}
-\corresp[*]{[Corresponding author and email]}
+\author[1]{B. D. Redelings}
+\author[1,\ast]{F. K. Mendes}
+\address[1]{LSU Baton Rouge, LA}
+\corresp[*]{fmendes@lsu.edu}
 \markboth{[Authors]}{Bayesian inference under QuaSSE}
 
-\abstract{[Abstract]}
-\keywords{[Keywords]}
+\abstract{The QuaSSE model generates a birth-death tree where speciation and extinction rates depend on a randomly varying continuous character.  We implement Bayesian inference under the QuaSSE model..}
+\keywords{speciation, extinction, continuous, phylogeny}
 \maketitle
 
 \section{Introduction}
 
 We would like to know how and why rates of speciation and extinction change.
-\citet{FitzJohn2010} introduces a model where these rates are a deterministic function of a continuous character.
-The continuous character is random and follows a Brownian motion model.
+\citet{FitzJohn2010} introduces a model where these rates are a deterministic function of a continuous character $X_t$.
+The continuous character $X_t$ is random and follows a Brownian motion model.
+
+
+
+\section{New Approach}
+
+\subsection{Distribution of $X$ at the root of the tree}
+In order to do a simulation study, we need to be able to draw a value for the continuous character at the root of the tree.
+DiversiTree uses a prior that is constructed from the observed data, but that doesn't work for a simulation.
 
 \section{Results}
 
 
+
+% What starting conditions (i.e. crown or origin) and sampling conditions did we implement?
+% 
+
+\subsection{Simulating from QuaSSE}
+Figuring out how to simulate accurately from QuaSSE was non-trival.
+It was also important, since we are assuming that simulations are the ground truth that is used to judge the Bayesian inference.
+
 \subsection{Coverage study}
+Initial trait value is `Normal(0,1)`.
+Starts at a single lineage and conditions on at least 1 surviving descendant.
+
 
 \subsection{Example: FitzJohn}
-        
+\citep{FitzJohn2010} analyzed a data set that included a time tree of 233 primates, with female body mass measured at the tips of the tree.
+There is a focal clade that consists of 81 Old World monkeys, with observed masses from 1.25 to 16.9 kg.
+They assume zero drift.
+Starts at a Crown bifurcation, and conditions on both daughters surviving, with complete present-day sampling.
+Initial trait value sampled from Data-dependent weights.
+They assume an observation standard deviation of 0.02. 
+
+
 \subsection{Example: Joint Inference from Sequences and Traits}
 
 
