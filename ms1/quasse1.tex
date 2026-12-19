@@ -47,6 +47,7 @@ DiversiTree uses a prior that is constructed from the observed data, but that do
 \subsection{Simulating from QuaSSE}
 Figuring out how to simulate accurately from QuaSSE was non-trival.
 It was also important, since we are assuming that simulations are the ground truth that is used to judge the Bayesian inference.
+And we couldn't just say that the starting value was a parameter and put a prior on it, because we need to redraw the root character if the simulation doesn't meet the selection criteria -- for example survival of at least one lineage to the present.
 
 \subsection{Coverage study}
 Initial trait value is `Normal(0,1)`.
